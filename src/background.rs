@@ -85,10 +85,26 @@ impl Worker {
     }
 
     fn save(&self) -> Result<()> {
-        write_json(
-            &self.directory.join("status.json"),
-            &*self.progress.borrow(),
-        )
+        let path = self.directory.join("status.json");
+        let progress = self.progress.borrow();
+        for attempt in 0..5 {
+            match write_json(&path, &*progress) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if cfg!(windows)
+                        && attempt < 4
+                        && error.chain().any(|cause| {
+                            cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                                matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                            })
+                        }) =>
+                {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!()
     }
 
     pub fn stopping(&self) -> bool {

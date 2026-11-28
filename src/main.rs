@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use nice_sync::{
     access::{self, Code, Destination, Membership},
     language::{self, Applied},
+    mesh,
     peer::{self, Answer, Client, Request},
     store::{Store, lock_directory, read_json, validate_path, write_json, write_text},
     sync,
@@ -34,6 +35,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run and manage a network of symmetric participants.
+    Mesh {
+        #[command(subcommand)]
+        operation: Mesh,
+    },
     /// Open the terminal menu (also the default with no subcommand).
     Menu,
     /// Build and install the latest GitHub version on Windows or Linux.
@@ -162,6 +168,29 @@ struct SyncOptions {
 }
 
 #[derive(Subcommand)]
+enum Mesh {
+    /// Show this device's public key for the shared participant list.
+    Key,
+    /// Accept and initiate exchanges on every participant.
+    Run {
+        #[arg(long)]
+        direct: Option<SocketAddr>,
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
+        every: u64,
+    },
+    /// Publish a folder policy from the given configuration heads.
+    Publish {
+        file: PathBuf,
+        #[arg(long)]
+        base: Vec<String>,
+    },
+    /// Queue a message for every participant.
+    Message { text: String },
+    /// Show current configuration heads and messages.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum Archive {
     Index {
         source: PathBuf,
@@ -198,6 +227,15 @@ async fn run() -> Result<()> {
         PathBuf::from(".nice-sync")
     });
     match command {
+        Command::Mesh { operation } => match operation {
+            Mesh::Key => mesh::key(&state)?,
+            Mesh::Run { direct, every } => {
+                mesh::run(&state, direct, Duration::from_secs(every)).await?
+            }
+            Mesh::Publish { file, base } => mesh::publish(&state, &file, base)?,
+            Mesh::Message { text } => mesh::message(&state, text)?,
+            Mesh::Status => mesh::status(&state)?,
+        },
         Command::Menu => unreachable!(),
         Command::Update => update::run()?,
         Command::Archive { operation } => {

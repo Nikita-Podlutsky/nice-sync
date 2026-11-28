@@ -96,8 +96,11 @@ struct Registry {
 }
 
 pub fn key(state: &Path) -> Result<SecretKey> {
-    let _lock = lock_directory(&state.join("identity"))?;
     let file = state.join("identity").join("key.json");
+    if let Some(bytes) = read_json::<Option<[u8; 32]>>(&file)? {
+        return Ok(SecretKey::from_bytes(&bytes));
+    }
+    let _lock = lock_directory(&state.join("identity"))?;
     if let Some(bytes) = read_json::<Option<[u8; 32]>>(&file)? {
         return Ok(SecretKey::from_bytes(&bytes));
     }

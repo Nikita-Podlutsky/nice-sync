@@ -181,9 +181,15 @@ fn background_sync_survives_launcher_and_stops_between_passes() -> Result<()> {
         Ok(serde_json::from_str(&fixture.run("laptop", &["status"])?)?)
     };
     let check = (|| -> Result<()> {
-        assert!(fixture.run("laptop", &args)?.contains("already running"));
+        let repeated = fixture.run("laptop", &args)?;
+        ensure!(
+            repeated.contains("already running"),
+            "unexpected repeated start: {repeated}; log: {}",
+            fs::read_to_string(fixture.path("state-laptop/background/sync.log"))?
+        );
         fixture.write("server-files/docs/background.txt", "after launcher exit")?;
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
             let state = status()?;
             if state["last_success_unix"].is_number()
                 && fixture.path("laptop-files/docs/background.txt").is_file()
@@ -206,7 +212,8 @@ fn background_sync_survives_launcher_and_stops_between_passes() -> Result<()> {
         anyhow::bail!("background sync did not transfer the file: {}", status()?)
     })();
     fixture.run("laptop", &["stop"])?;
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
         if status()?["phase"] == "stopped" {
             return check;
         }

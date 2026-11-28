@@ -14,6 +14,14 @@ const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 pub async fn bind(key: SecretKey, direct: Option<SocketAddr>) -> Result<Endpoint> {
+    bind_protocol(key, direct, ALPN).await
+}
+
+pub(crate) async fn bind_protocol(
+    key: SecretKey,
+    direct: Option<SocketAddr>,
+    protocol: &[u8],
+) -> Result<Endpoint> {
     let builder = match direct {
         Some(address) => Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
@@ -23,7 +31,7 @@ pub async fn bind(key: SecretKey, direct: Option<SocketAddr>) -> Result<Endpoint
     };
     Ok(builder
         .secret_key(key)
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![protocol.to_vec()])
         .bind()
         .await?)
 }

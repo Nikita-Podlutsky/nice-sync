@@ -1,5 +1,6 @@
 pub mod access;
 pub mod language;
+pub mod mesh;
 pub mod peer;
 pub mod published;
 pub mod store;
