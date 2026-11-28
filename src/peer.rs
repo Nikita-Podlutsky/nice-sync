@@ -197,9 +197,26 @@ impl Client {
             .into_iter()
             .find(|socket| socket.is_ipv4() == address.is_ipv4())
             .context("no local UDP socket for the direct P2P path")?;
-        let endpoint = wire::bind(access::key(state)?, Some(local))
-            .await
-            .context("reopening the local UDP socket for P2P transfer")?;
+        let key = access::key(state)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let endpoint = loop {
+            match wire::bind(key.clone(), Some(local)).await {
+                Ok(endpoint) => break endpoint,
+                Err(error)
+                    if tokio::time::Instant::now() < deadline
+                        && error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
+                        }) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                Err(error) => {
+                    return Err(error).context("reopening the local UDP socket for P2P transfer");
+                }
+            }
+        };
         let direct = EndpointAddr::new(destination.endpoint.id).with_ip_addr(address);
         let connection = wire::connect(&endpoint, direct)
             .await

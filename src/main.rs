@@ -169,6 +169,41 @@ struct SyncOptions {
 
 #[derive(Subcommand)]
 enum Mesh {
+    /// Create a network containing this first participant.
+    Init {
+        network: String,
+        device: String,
+        #[arg(long)]
+        direct: Option<SocketAddr>,
+    },
+    /// Revoke a participant and distribute the revocation.
+    Revoke { device: String },
+    /// Issue a one-use mesh invitation from this participant.
+    Invite { device: String },
+    /// Join with a mesh invitation, read from stdin if omitted.
+    Join {
+        code: Option<String>,
+        #[arg(long)]
+        direct: Option<SocketAddr>,
+    },
+
+    /// Convert legacy network.sync rules to explicit mesh links.
+    MigratePolicy { file: PathBuf },
+    /// List archived versions received in this folder.
+    History { folder: String, path: String },
+    /// Restore an archived version to an explicitly chosen destination.
+    Restore {
+        folder: String,
+        path: String,
+        version: u64,
+        destination: PathBuf,
+    },
+    /// Approve a local path for a named folder.
+    Mount { folder: String, path: PathBuf },
+    /// Create or reopen a local policy draft.
+    Draft,
+    /// Publish the local draft against its original revision.
+    PublishDraft,
     /// Show this device's public key for the shared participant list.
     Key,
     /// Accept and initiate exchanges on every participant.
@@ -219,7 +254,7 @@ async fn run() -> Result<()> {
     let state = state.unwrap_or_else(|| {
         if matches!(
             command,
-            Command::Start { .. } | Command::Status | Command::Stop
+            Command::Start { .. } | Command::Status | Command::Stop | Command::Mesh { .. }
         ) && let Some(home) = home
         {
             return home.join(".nice-sync");
@@ -228,6 +263,37 @@ async fn run() -> Result<()> {
     });
     match command {
         Command::Mesh { operation } => match operation {
+            Mesh::Init {
+                network,
+                device,
+                direct,
+            } => mesh::init(&state, network, device, direct)?,
+            Mesh::Revoke { device } => mesh::revoke(&state, &device)?,
+            Mesh::Invite { device } => println!("{}", mesh::invite(&state, device)?),
+            Mesh::Join { code, direct } => {
+                let code = if let Some(code) = code {
+                    code
+                } else {
+                    let mut code = String::new();
+                    if io::stdin().is_terminal() {
+                        eprintln!("Paste the mesh invitation:");
+                    }
+                    io::stdin().read_line(&mut code)?;
+                    code
+                };
+                println!("Joined as {}", mesh::join(&state, &code, direct).await?);
+            }
+            Mesh::MigratePolicy { file } => mesh::migrate_policy(&file)?,
+            Mesh::History { folder, path } => mesh::history(&state, &folder, &path)?,
+            Mesh::Restore {
+                folder,
+                path,
+                version,
+                destination,
+            } => mesh::restore(&state, &folder, &path, version, &destination)?,
+            Mesh::Mount { folder, path } => mesh::mount(&state, folder, &path)?,
+            Mesh::Draft => println!("{}", mesh::draft(&state)?.display()),
+            Mesh::PublishDraft => println!("{}", mesh::publish_draft(&state)?),
             Mesh::Key => mesh::key(&state)?,
             Mesh::Run { direct, every } => {
                 mesh::run(&state, direct, Duration::from_secs(every)).await?
@@ -356,6 +422,13 @@ async fn run() -> Result<()> {
                     input
                 }
             };
+            if code.trim().starts_with("NSM1-") {
+                println!("Joined as {}", mesh::join(&state, &code, None).await?);
+                if sync {
+                    mesh::run(&state, None, Duration::from_secs(2)).await?;
+                }
+                return Ok(());
+            }
             let code = Code::read(&code)?;
             let _lock = lock_directory(&state.join("runtime"))?;
             let member = Membership {
@@ -451,8 +524,27 @@ async fn run() -> Result<()> {
             mut options,
             applied,
         } => {
-            options.every.get_or_insert(10);
-            if !applied && options.config.is_none() && options.publish_config.is_none() {
+            let mesh_profile = mesh::configured(&state);
+            if mesh_profile {
+                ensure!(
+                    !applied
+                        && !options.follow_config
+                        && options.config.is_none()
+                        && options.publish_config.is_none()
+                        && options.share.is_none()
+                        && !options.p2p_only
+                        && !options.show_route,
+                    "mesh start accepts --direct and --every; use mesh publish to change folder policy"
+                );
+            }
+            options
+                .every
+                .get_or_insert(if mesh_profile { 2 } else { 10 });
+            if !mesh_profile
+                && !applied
+                && options.config.is_none()
+                && options.publish_config.is_none()
+            {
                 options.follow_config = true;
             }
             background::start(&state, &options)?;

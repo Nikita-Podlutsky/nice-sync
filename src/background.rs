@@ -1,6 +1,7 @@
 use crate::{SyncOptions, run_sync};
 use anyhow::{Context, Result, bail, ensure};
 use nice_sync::{
+    mesh,
     store::{lock_directory, read_json, write_json},
     sync::FolderProgress,
 };
@@ -36,11 +37,15 @@ pub struct Worker {
 
 impl Worker {
     pub fn ready(&self, device: &str, peer: &str, share: Option<String>) -> Result<()> {
+        self.ready_as(device, peer, share, "ready")
+    }
+
+    fn ready_as(&self, device: &str, peer: &str, share: Option<String>, phase: &str) -> Result<()> {
         *self.progress.borrow_mut() = Progress {
             device: device.into(),
             peer: peer.into(),
             share,
-            phase: "ready".into(),
+            phase: phase.into(),
             ..Progress::default()
         };
         self.save()
@@ -137,6 +142,20 @@ pub async fn run(state: &Path) -> Result<()> {
         directory,
         progress: RefCell::default(),
     };
+    if mesh::configured(state) {
+        return mesh::run_until(
+            state,
+            options.direct,
+            Duration::from_secs(options.every.unwrap_or(2)),
+            |name, network| worker.ready_as(name, network, None, "mesh"),
+            async {
+                while !worker.stopping() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            },
+        )
+        .await;
+    }
     run_sync(state, options, Some(&worker)).await
 }
 
@@ -276,6 +295,9 @@ pub fn snapshot(state: &Path) -> Result<Progress> {
         progress.phase = "stopping".into();
     } else if progress.phase.is_empty() {
         progress.phase = "starting".into();
+    }
+    if mesh::configured(state) {
+        progress.folders = mesh::progress(state)?;
     }
     Ok(progress)
 }

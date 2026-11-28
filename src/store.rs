@@ -32,16 +32,27 @@ pub struct Store {
     _lock: File,
 }
 
-pub fn lock_directory(path: &Path) -> Result<File> {
+fn open_lock(path: &Path) -> Result<File> {
     fs::create_dir_all(path)?;
-    let lock = File::options()
+    Ok(File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path.join("lock"))?;
+        .open(path.join("lock"))?)
+}
+
+pub fn lock_directory(path: &Path) -> Result<File> {
+    let lock = open_lock(path)?;
     lock.try_lock()
         .with_context(|| format!("state directory is in use: {}", path.display()))?;
+    Ok(lock)
+}
+
+pub(crate) fn wait_for_directory(path: &Path) -> Result<File> {
+    let lock = open_lock(path)?;
+    lock.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
     Ok(lock)
 }
 
@@ -225,7 +236,14 @@ impl Blob {
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        let lock = lock_directory(root)?;
+        Self::with_lock(root, lock_directory(root)?)
+    }
+
+    pub(crate) fn open_wait(root: &Path) -> Result<Self> {
+        Self::with_lock(root, wait_for_directory(root)?)
+    }
+
+    fn with_lock(root: &Path, lock: File) -> Result<Self> {
         fs::create_dir_all(root.join("objects"))?;
         let catalog = read_json(&root.join("catalog.json"))?;
         Ok(Self {

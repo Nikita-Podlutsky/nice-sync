@@ -88,8 +88,24 @@ impl Drop for Screen {
     }
 }
 
+#[derive(PartialEq)]
+struct Span {
+    x: u16,
+    foreground: Color,
+    background: Color,
+    text: String,
+}
+
+#[derive(Default)]
+struct Canvas {
+    width: u16,
+    rows: Vec<Vec<Span>>,
+    cursor: Option<(u16, u16)>,
+}
+
 struct Frame {
-    out: io::Stdout,
+    canvas: Canvas,
+    background: Color,
     width: u16,
     height: u16,
 }
@@ -97,9 +113,16 @@ struct Frame {
 impl Frame {
     fn new() -> Result<Self> {
         let (width, height) = terminal::size()?;
-        let mut out = io::stdout();
-        queue!(out, Hide, SetBackgroundColor(DARK), Clear(ClearType::All))?;
-        Ok(Self { out, width, height })
+        Ok(Self {
+            canvas: Canvas {
+                width,
+                rows: (0..height).map(|_| Vec::new()).collect(),
+                cursor: None,
+            },
+            background: DARK,
+            width,
+            height,
+        })
     }
 
     fn line(&mut self, x: u16, y: u16, width: u16, color: Color, text: &str) -> Result<()> {
@@ -119,12 +142,51 @@ impl Frame {
                 true
             })
             .collect();
-        queue!(
-            self.out,
-            MoveTo(x, y),
-            SetForegroundColor(color),
-            Print(text)
-        )?;
+        self.canvas.rows[y as usize].push(Span {
+            x,
+            foreground: color,
+            background: self.background,
+            text,
+        });
+        Ok(())
+    }
+
+    fn render(self, shown: &mut Canvas) -> Result<()> {
+        let resized = shown.width != self.width || shown.rows.len() != self.height as usize;
+        if !resized && shown.rows == self.canvas.rows && shown.cursor == self.canvas.cursor {
+            return Ok(());
+        }
+        let mut out = io::stdout().lock();
+        if resized {
+            queue!(out, SetBackgroundColor(DARK), Clear(ClearType::All))?;
+        }
+        for (y, spans) in self.canvas.rows.iter().enumerate() {
+            if !resized && shown.rows[y] == *spans {
+                continue;
+            }
+            queue!(
+                out,
+                MoveTo(0, y as u16),
+                SetBackgroundColor(DARK),
+                Clear(ClearType::CurrentLine)
+            )?;
+            for span in spans {
+                queue!(
+                    out,
+                    MoveTo(span.x, y as u16),
+                    SetBackgroundColor(span.background),
+                    SetForegroundColor(span.foreground),
+                    Print(&span.text)
+                )?;
+            }
+        }
+        if let Some((x, y)) = self.canvas.cursor {
+            queue!(out, MoveTo(x, y), Show)?;
+        } else if shown.cursor.is_some() {
+            queue!(out, Hide)?;
+        }
+        out.flush()?;
+        *shown = self.canvas;
         Ok(())
     }
 
@@ -148,6 +210,7 @@ pub(super) fn menu(
     reduced: bool,
 ) -> Result<Option<usize>> {
     let _screen = Screen::enter()?;
+    let mut shown = Canvas::default();
     let mut pulse = 0;
     let mut folder = String::new();
     let mut search: Option<String> = None;
@@ -197,10 +260,7 @@ pub(super) fn menu(
         let first = active.saturating_sub(visible - 1);
         for (row, &index) in filtered.iter().skip(first).take(visible).enumerate() {
             let chosen = filtered.get(active) == Some(&index);
-            queue!(
-                frame.out,
-                SetBackgroundColor(if chosen { FOCUS } else { DARK })
-            )?;
+            frame.background = if chosen { FOCUS } else { DARK };
             let marker = if chosen { "›" } else { " " };
             frame.line(
                 2,
@@ -210,13 +270,13 @@ pub(super) fn menu(
                 &format!("{marker} {}", actions[index]),
             )?;
         }
-        queue!(frame.out, SetBackgroundColor(DARK))?;
+        frame.background = DARK;
         if let Some(query) = &search {
             frame.footer(&format!("/ {query}   Esc очистить"))?;
         } else {
             frame.footer("↑↓ Действие   Enter Открыть   Tab Папка   / Поиск   Esc Выход")?;
         }
-        frame.out.flush()?;
+        frame.render(&mut shown)?;
         pulse = (pulse + 1) % 4;
         if let Some(Event::Key(key)) = tick()?
             && key.kind != KeyEventKind::Release
@@ -278,6 +338,7 @@ impl Frame {
         details: bool,
     ) -> Result<()> {
         let (phase, color) = match status.phase.as_str() {
+            "mesh" => ("Равноправный обмен", BLUE),
             "syncing" => ("Обмен", BLUE),
             "stopping" => ("Завершается проход", AMBER),
             "waiting" if status.last_error.is_some() => ("Ожидание повтора", CORAL),
@@ -445,7 +506,19 @@ fn mib(bytes: u64) -> f64 {
 }
 
 pub(super) fn edit(file: &Path, state: &Path, reduced: bool) -> Result<()> {
+    edit_with(file, state, reduced, |source| {
+        language::parse(source).map(drop)
+    })
+}
+
+pub(super) fn edit_with(
+    file: &Path,
+    state: &Path,
+    reduced: bool,
+    validate: impl Fn(&str) -> Result<()>,
+) -> Result<()> {
     let _screen = Screen::enter()?;
+    let mut shown = Canvas::default();
     let mut original = read_optional_text(file)?;
     let mut chars: Vec<char> = original
         .as_deref()
@@ -556,13 +629,10 @@ pub(super) fn edit(file: &Path, state: &Path, reduced: bool) -> Result<()> {
             )?;
         }
         if side > 9 && top + ((row - first) as u16) < frame.height.saturating_sub(2) {
-            queue!(
-                frame.out,
-                MoveTo(6 + (column - horizontal) as u16, top + (row - first) as u16),
-                Show
-            )?;
+            frame.canvas.cursor =
+                Some((6 + (column - horizontal) as u16, top + (row - first) as u16));
         }
-        frame.out.flush()?;
+        frame.render(&mut shown)?;
         pulse = (pulse + 1) % 4;
         let Some(event) = tick()? else { continue };
         if let Event::Paste(text) = event {
@@ -606,7 +676,7 @@ pub(super) fn edit(file: &Path, state: &Path, reduced: bool) -> Result<()> {
                 {
                     text = text.replace('\n', "\r\n");
                 }
-                if let Err(error) = language::parse(&text) {
+                if let Err(error) = validate(&text) {
                     message = format!("{error:#}");
                 } else if read_optional_text(file)? != original {
                     let (mut draft, path) = tempfile::Builder::new()

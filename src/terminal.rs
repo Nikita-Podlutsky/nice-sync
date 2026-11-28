@@ -11,6 +11,7 @@ use crossterm::{
 use nice_sync::{
     access::Membership,
     language::Applied,
+    mesh,
     store::{read_json, write_json},
 };
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,9 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
         command.current_dir(&work).arg("--state").arg(&state);
         command
     };
+    if mesh::configured(&state) {
+        return mesh_menu(&state, command, &settings_file, &mut settings);
+    }
     let mut session = Session::default();
     let mut cursor = 0;
     loop {
@@ -212,6 +216,7 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
             "Журнал",
             "Обновить из GitHub",
             "Выход",
+            "Создать равноправную сеть",
         ];
         let Some(action) = workspace::menu(
             &header,
@@ -273,6 +278,9 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
                 }
                 7 => {
                     run_child(process.arg("join"), "подключение")?;
+                    if mesh::configured(&state) {
+                        return Ok(());
+                    }
                     pause()?;
                 }
                 8 => {
@@ -299,6 +307,11 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
                     println!("Следующий запуск использует новую сборку.");
                     pause()?;
                 }
+                11 => {
+                    let network = prompt("Название новой сети")?;
+                    let device = prompt("Имя этого устройства")?;
+                    mesh::init(&state, network, device, settings.listen)?;
+                }
                 _ => unreachable!(),
             }
             Ok(())
@@ -307,6 +320,145 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
             eprintln!("{error:#}");
             pause()?;
         }
+        if mesh::configured(&state) {
+            session.stop()?;
+            return mesh_menu(&state, command, &settings_file, &mut settings);
+        }
+    }
+}
+
+fn mesh_menu(
+    state: &Path,
+    command: impl Fn() -> Command,
+    settings_file: &Path,
+    settings: &mut Settings,
+) -> Result<()> {
+    let mut cursor = 0;
+    let actions = [
+        "Запустить равноправный обмен",
+        "Остановить фоновый обмен",
+        "Пригласить устройство",
+        "Статус сети и сообщения",
+        "Отправить сообщение",
+        "Редактировать общую политику",
+        "Опубликовать черновик",
+        "Подтвердить локальную папку",
+        "Сетевые настройки",
+        "Обновить из GitHub",
+        "Отозвать устройство",
+        "Выход",
+    ];
+    loop {
+        let header = format!("Nice Sync\nРавноправная сеть  ·  {}", state.display());
+        let Some(action) = workspace::menu(
+            &header,
+            &actions,
+            &mut cursor,
+            state,
+            settings.reduce_motion,
+        )?
+        else {
+            return Ok(());
+        };
+        let result = (|| -> Result<()> {
+            let mut process = command();
+            match action {
+                0 => {
+                    process
+                        .arg("start")
+                        .arg("--every")
+                        .arg(settings.interval.to_string());
+                    if let Some(address) = settings.listen {
+                        process.arg("--direct").arg(address.to_string());
+                    }
+                    run_child(&mut process, "запуск")?;
+                }
+                1 => crate::background::stop(state)?,
+                2 => {
+                    println!("{}", mesh::invite(state, prompt("Имя нового устройства")?)?);
+                    pause()?;
+                }
+                3 => {
+                    mesh::status(state)?;
+                    pause()?;
+                }
+                4 => {
+                    mesh::message(state, prompt("Сообщение для участников")?)?;
+                }
+                5 => {
+                    let file = mesh::draft(state)?;
+                    workspace::edit_with(&file, state, settings.reduce_motion, |source| {
+                        mesh::validate_draft(state, source)
+                    })?;
+                }
+                6 => {
+                    println!("Опубликована редакция {}", mesh::publish_draft(state)?);
+                    pause()?;
+                }
+                7 => mesh::mount(
+                    state,
+                    prompt("Имя папки из политики")?,
+                    Path::new(&prompt("Абсолютный путь на этом устройстве")?),
+                )?,
+                8 => edit_mesh_settings(state, settings, settings_file)?,
+                9 => {
+                    run_child(process.arg("update"), "обновление")?;
+                    pause()?;
+                }
+                10 => {
+                    mesh::revoke(state, &prompt("Имя устройства для отзыва")?)?;
+                    pause()?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        if action == 11 {
+            return Ok(());
+        }
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            pause()?;
+        }
+    }
+}
+
+fn edit_mesh_settings(state: &Path, settings: &mut Settings, file: &Path) -> Result<()> {
+    let mut cursor = 0;
+    loop {
+        let address = settings
+            .listen
+            .map(|address| address.to_string())
+            .unwrap_or_else(|| "авто".into());
+        let listen = format!("Локальный адрес  {address}");
+        let seconds = format!("Интервал  {} с", settings.interval);
+        let animation = format!(
+            "Меньше анимации  {}",
+            if settings.reduce_motion {
+                "да"
+            } else {
+                "нет"
+            }
+        );
+        match choose(
+            &format!("Сетевые настройки  ·  {}", state.display()),
+            &[&listen, &seconds, &animation, "Назад"],
+            &mut cursor,
+        )? {
+            Some(0) => {
+                settings.listen = optional(prompt("IP:порт этого устройства, пусто для авто")?)
+                    .map(|text| text.parse())
+                    .transpose()?
+            }
+            Some(1) => {
+                let seconds = prompt("Интервал в секундах")?.parse()?;
+                ensure!(seconds > 0, "интервал должен быть положительным");
+                settings.interval = seconds;
+            }
+            Some(2) => settings.reduce_motion = !settings.reduce_motion,
+            _ => return Ok(()),
+        }
+        write_json(file, settings)?;
     }
 }
 

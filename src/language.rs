@@ -115,7 +115,48 @@ pub struct Filter {
 }
 
 impl Filter {
-    fn matches(&self, path: &str, directory: bool) -> bool {
+    pub(crate) fn definition(&self) -> (&str, bool) {
+        (&self.source, self.directory)
+    }
+
+    pub(crate) fn compile(source: String, directory: bool) -> Result<Self> {
+        let parts = source.split('/').collect::<Vec<_>>();
+        let mut pattern = "^".to_owned();
+        for (index, part) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            match *part {
+                "" | "." | ".." => return Err(anyhow::anyhow!("invalid relative glob")),
+                "**" if last => pattern.push_str(".*"),
+                "**" => pattern.push_str("(?:[^/]+/)*"),
+                part if part.contains("**") || part.contains('\\') => {
+                    return Err(anyhow::anyhow!(
+                        "use '/' and put '**' in its own path component"
+                    ));
+                }
+                part => {
+                    for c in part.chars() {
+                        match c {
+                            '*' => pattern.push_str("[^/]*"),
+                            '?' => pattern.push_str("[^/]"),
+                            _ => pattern.push_str(&regex::escape(&c.to_string())),
+                        }
+                    }
+                    if !last {
+                        pattern.push('/');
+                    }
+                }
+            }
+        }
+        pattern.push('$');
+        let pattern = Regex::new(&pattern)?;
+        Ok(Self {
+            directory,
+            pattern,
+            source,
+        })
+    }
+
+    pub(crate) fn matches(&self, path: &str, directory: bool) -> bool {
         if self.directory {
             return directory && self.pattern.is_match(path)
                 || path
@@ -319,38 +360,7 @@ impl Parser {
             _ => return Err(at.syntax("expected 'file' or 'directory'")),
         };
         let (at, source) = self.text()?;
-        let parts = source.split('/').collect::<Vec<_>>();
-        let mut pattern = "^".to_owned();
-        for (index, part) in parts.iter().enumerate() {
-            let last = index + 1 == parts.len();
-            match *part {
-                "" | "." | ".." => return Err(at.semantic("invalid relative glob")),
-                "**" if last => pattern.push_str(".*"),
-                "**" => pattern.push_str("(?:[^/]+/)*"),
-                part if part.contains("**") || part.contains('\\') => {
-                    return Err(at.semantic("use '/' and put '**' in its own path component"));
-                }
-                part => {
-                    for c in part.chars() {
-                        match c {
-                            '*' => pattern.push_str("[^/]*"),
-                            '?' => pattern.push_str("[^/]"),
-                            _ => pattern.push_str(&regex::escape(&c.to_string())),
-                        }
-                    }
-                    if !last {
-                        pattern.push('/');
-                    }
-                }
-            }
-        }
-        pattern.push('$');
-        let pattern = Regex::new(&pattern).map_err(|error| at.semantic(error.to_string()))?;
-        Ok(Filter {
-            directory,
-            pattern,
-            source,
-        })
+        Filter::compile(source, directory).map_err(|error| at.semantic(error.to_string()))
     }
 
     fn list<T>(&mut self, item: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<T>> {
