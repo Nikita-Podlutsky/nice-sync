@@ -20,7 +20,7 @@ nice-sync --help
 
 Для локальной сборки используйте `cargo build --locked --release`. Исполняемый файл появится в `target/release` под именем `nice-sync.exe` на Windows или `nice-sync` на Linux. В PowerShell можно запустить его как `.\target\release\nice-sync.exe --help`.
 
-На Linux после установки откройте `nice-sync` для меню или запустите `nice-sync update` для обновления из GitHub. Для перехода со старой установки и работы с меню см. [инструкцию для Arch](docs/usage.md#запуск-arch).
+После установки откройте `nice-sync` для меню или запустите `nice-sync update` для обновления из GitHub. Порядок первой установки описан для [Windows](docs/usage.md#обновление-на-windows) и [Arch](docs/usage.md#запуск-arch).
 
 ## Первое подключение
 

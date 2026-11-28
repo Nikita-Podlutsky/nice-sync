@@ -36,7 +36,7 @@ struct Cli {
 enum Command {
     /// Open the terminal menu (also the default with no subcommand).
     Menu,
-    /// Build and install the latest GitHub version on Linux.
+    /// Build and install the latest GitHub version on Windows or Linux.
     Update,
     /// Keep and inspect local file versions.
     Archive {
