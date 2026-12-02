@@ -4,7 +4,7 @@ use crate::{
     published::{install, local_blob, remove},
     store::{
         Blob, Store, ensure_portable_catalog, fingerprint, is_link, local_path, lock_directory,
-        push_version, read_json, scan, validate_path, write_json,
+        push_version, read_json, scan, validate_path, wait_for_directory, write_json,
     },
     sync::FolderProgress,
     transfer::{PACK_BYTES, PartialFile, read_range},
@@ -29,6 +29,8 @@ pub(super) enum Request {
     Manifest {
         revision: String,
         folder: String,
+        #[serde(default)]
+        mirror: bool,
     },
     Read {
         revision: String,
@@ -44,6 +46,11 @@ pub(super) enum Answer {
     Exchange(History),
     Enrolled(enrollment::Welcome),
     Manifest(BTreeMap<String, Blob>),
+    Mirror {
+        files: BTreeMap<String, Blob>,
+        deleted: BTreeMap<String, Blob>,
+        acknowledged: BTreeMap<String, Blob>,
+    },
     Data,
 }
 
@@ -98,27 +105,21 @@ fn permitted<'a>(
         .context("no exchange rule for this folder and direction")
 }
 
-fn mount(mesh: &Mesh, policy: &Policy, folder: &str) -> Result<PathBuf> {
-    let mounts: BTreeMap<String, PathBuf> = read_json(&mesh.directory.join("mounts.json"))?;
-    let path = mounts
+fn configured_root(mesh: &Mesh, policy: &Policy, folder: &str) -> Result<PathBuf> {
+    let local = name(mesh, mesh.key.public())?;
+    let path = policy
         .get(folder)
-        .context("folder has no approved local mount")?;
+        .and_then(|folder| folder.paths.get(&local))
+        .context("folder has no local path in the shared configuration")?;
     ensure!(
         path.is_absolute(),
-        "approved local path must be absolute on this device"
+        "configured folder path must be absolute on this device"
     );
-    let local = name(mesh, mesh.key.public())?;
-    ensure!(
-        policy
-            .get(folder)
-            .and_then(|folder| folder.paths.get(&local))
-            == Some(path),
-        "folder policy differs from the approved local path"
-    );
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("opening {}", path.display()))?;
     ensure!(
         metadata.is_dir() && !is_link(&metadata),
-        "unsafe local mount"
+        "unsafe local folder"
     );
     let root = path.canonicalize()?;
     let state = mesh
@@ -130,13 +131,15 @@ fn mount(mesh: &Mesh, policy: &Policy, folder: &str) -> Result<PathBuf> {
         !root.starts_with(&state) && !state.starts_with(&root),
         "folder overlaps Nice Sync state"
     );
-    for (other, path) in &mounts {
+    for (other, settings) in policy {
         if other != folder
+            && let Some(path) = settings.paths.get(&local)
+            && path.is_absolute()
             && let Ok(path) = path.canonicalize()
         {
             ensure!(
                 !root.starts_with(&path) && !path.starts_with(&root),
-                "approved folders overlap"
+                "configured folders overlap"
             );
         }
     }
@@ -168,7 +171,9 @@ pub(super) fn serve(mesh: &Mesh, peer: EndpointId, request: Request) -> Result<(
             };
             return Ok((Answer::Exchange(mesh.exchange(history)?), Vec::new()));
         }
-        Request::Manifest { revision, folder }
+        Request::Manifest {
+            revision, folder, ..
+        }
         | Request::Read {
             revision, folder, ..
         } => (revision, folder),
@@ -181,15 +186,37 @@ pub(super) fn serve(mesh: &Mesh, peer: EndpointId, request: Request) -> Result<(
         "configuration changed; retry the next exchange"
     );
     let link = permitted(mesh, &policy, folder, mesh.key.public(), peer)?;
-    let root = mount(mesh, &policy, folder)?;
+    let root = configured_root(mesh, &policy, folder)?;
     let filters = policy[folder].filters(link)?;
     match request {
-        Request::Manifest { .. } => {
+        Request::Manifest { mirror, .. } => {
+            let mirrored = policy[folder].mirror_deletes(link);
+            ensure!(
+                !mirrored || mirror,
+                "update both devices to synchronize deletions"
+            );
+            let directory = folder_state(mesh, folder, &root);
+            let _lock = mirrored
+                .then(|| wait_for_directory(&directory.join("write")))
+                .transpose()?;
             let files = scan(&root, |path, directory| ignored(&filters, path, directory))?
                 .into_iter()
                 .map(|(path, file)| Ok((path, fingerprint(&mut File::open(file)?)?)))
                 .collect::<Result<_>>()?;
-            Ok((Answer::Manifest(files), Vec::new()))
+            let answer = if mirrored {
+                let origin = &policy[folder].paths[&link.to];
+                let mut mirror = MirrorState::open(&directory, origin, peer)?;
+                let deleted = mirror.missing(&root, &filters, &files);
+                mirror.observe(&files)?;
+                Answer::Mirror {
+                    files,
+                    deleted,
+                    acknowledged: mirror.index.acknowledged,
+                }
+            } else {
+                Answer::Manifest(files)
+            };
+            Ok((answer, Vec::new()))
         }
         Request::Read {
             path, blob, offset, ..
@@ -261,6 +288,131 @@ struct Receipt {
     origin: Option<PathBuf>,
 }
 
+#[derive(Default, Deserialize, PartialEq, Serialize)]
+struct MirrorIndex {
+    // Keep the last local version until the peer has acknowledged its disappearance.
+    observed: BTreeMap<String, Blob>,
+    // A repeated remote deletion must not remove a file recreated locally.
+    acknowledged: BTreeMap<String, Blob>,
+}
+
+struct MirrorState {
+    file: PathBuf,
+    index: MirrorIndex,
+}
+
+impl MirrorState {
+    fn open(directory: &Path, origin: &Path, peer: EndpointId) -> Result<Self> {
+        let pair_id = blake3::hash(&serde_json::to_vec(&(peer, origin))?).to_hex();
+        let file = directory
+            .canonicalize()?
+            .join(format!("mirror-{pair_id}.json"));
+        let index = match read_json::<Option<MirrorIndex>>(&file)? {
+            Some(index) => index,
+            None => {
+                let receipts: BTreeMap<String, Receipt> =
+                    read_json(&directory.join("receipts.json"))?;
+                let observed = receipts
+                    .into_iter()
+                    .filter(|(_, receipt)| {
+                        receipt.author == peer && receipt.origin.as_deref() == Some(origin)
+                    })
+                    .map(|(path, receipt)| (path, receipt.blob))
+                    .collect();
+                MirrorIndex {
+                    observed,
+                    ..MirrorIndex::default()
+                }
+            }
+        };
+        Ok(Self { file, index })
+    }
+
+    fn missing(
+        &self,
+        root: &Path,
+        filters: &[Filter],
+        files: &BTreeMap<String, Blob>,
+    ) -> BTreeMap<String, Blob> {
+        self.index
+            .observed
+            .iter()
+            .filter(|(path, _)| {
+                !files.contains_key(*path)
+                    && !ignored(filters, path, false)
+                    && missing_file(root, path)
+            })
+            .map(|(path, blob)| (path.clone(), blob.clone()))
+            .collect()
+    }
+
+    fn observe(&mut self, files: &BTreeMap<String, Blob>) -> Result<()> {
+        if files
+            .iter()
+            .any(|(path, blob)| self.index.observed.get(path) != Some(blob))
+        {
+            self.index.observed.extend(files.clone());
+            write_json(&self.file, &self.index)?;
+        }
+        Ok(())
+    }
+
+    fn suppresses(&self, path: &str, blob: &Blob, current: Option<&Blob>) -> bool {
+        current.is_none() && self.index.observed.get(path) == Some(blob)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile(
+        &mut self,
+        directory: &Path,
+        root: &Path,
+        link: &Link,
+        filters: &[Filter],
+        files: &BTreeMap<String, Blob>,
+        deleted: &BTreeMap<String, Blob>,
+        acknowledged: &BTreeMap<String, Blob>,
+    ) -> Result<()> {
+        for (path, blob) in deleted {
+            validate_path(path)?;
+            blob.validate()?;
+            ensure!(
+                !files.contains_key(path) && !ignored(filters, path, false),
+                "invalid deletion in mirror manifest"
+            );
+        }
+        let previous = read_json::<Option<MirrorIndex>>(&self.file)?;
+        self.index
+            .acknowledged
+            .retain(|path, blob| deleted.get(path) == Some(blob));
+        self.index.observed.retain(|path, blob| {
+            acknowledged.get(path) != Some(blob)
+                || ignored(filters, path, false)
+                || !missing_file(root, path)
+        });
+        for (path, blob) in deleted {
+            if self.index.acknowledged.get(path) != Some(blob) {
+                if self.index.observed.get(path) == Some(blob)
+                    && remove_unchanged(directory, root, &link.from, path, blob)?
+                {
+                    self.index.observed.remove(path);
+                }
+                self.index.acknowledged.insert(path.clone(), blob.clone());
+            }
+        }
+        if previous.as_ref() != Some(&self.index) {
+            write_json(&self.file, &self.index)?;
+        }
+        Ok(())
+    }
+}
+
+fn missing_file(root: &Path, path: &str) -> bool {
+    local_path(root, path).is_ok_and(|candidate| {
+        fs::symlink_metadata(candidate)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pull_folder(
     mesh: &Mesh,
@@ -272,18 +424,27 @@ async fn pull_folder(
     label: &str,
     progress: &mut FolderProgress,
 ) -> Result<()> {
-    let root = mount(mesh, policy, folder)?;
+    let root = configured_root(mesh, policy, folder)?;
+    let mirrored = policy[folder].mirror_deletes(link);
     let (answer, data) = wire::call(
         connection,
         &Request::Manifest {
             revision: revision.into(),
             folder: folder.into(),
+            mirror: mirrored,
         },
         &[],
     )
     .await?;
-    let Answer::Manifest(files) = answer else {
-        bail!("expected file manifest");
+    let (files, deletions) = match answer {
+        Answer::Mirror {
+            files,
+            deleted,
+            acknowledged,
+        } if mirrored => (files, Some((deleted, acknowledged))),
+        Answer::Manifest(files) if !mirrored => (files, None),
+        Answer::Manifest(_) => bail!("update both devices to synchronize deletions"),
+        _ => bail!("expected file manifest"),
     };
     ensure!(data.is_empty(), "unexpected file manifest body");
     let directory = folder_state(mesh, folder, &root);
@@ -291,14 +452,44 @@ async fn pull_folder(
     let origin = &policy[folder].paths[&link.from];
     let filters = policy[folder].filters(link)?;
     let receipt_file = directory.join("receipts.json");
-    let receipts: BTreeMap<String, Receipt> = read_json(&receipt_file)?;
-    let mut pending = Vec::new();
     for (path, blob) in &files {
         validate_path(path)?;
         blob.validate()?;
         ensure!(!ignored(&filters, path, false), "file is excluded");
+    }
+    let mut mirror = if let Some((deleted, acknowledged)) = &deletions {
+        let _lock = wait_for_directory(&directory.join("write"))?;
+        let _ledger = mesh.ledger_lock()?;
+        require_revision(mesh, revision)?;
+        let mut mirror = MirrorState::open(&directory, origin, peer)?;
+        mirror.reconcile(
+            &directory,
+            &root,
+            link,
+            &filters,
+            &files,
+            deleted,
+            acknowledged,
+        )?;
+        Some(mirror)
+    } else {
+        None
+    };
+    let receipts: BTreeMap<String, Receipt> = read_json(&receipt_file)?;
+    let mut pending = Vec::new();
+    let mut matching = BTreeMap::new();
+    for (path, blob) in &files {
         let current = local_blob(&root, path)?;
         if current.as_ref() == Some(blob) {
+            if mirrored {
+                matching.insert(path.clone(), blob.clone());
+            }
+            continue;
+        }
+        if mirror
+            .as_ref()
+            .is_some_and(|mirror| mirror.suppresses(path, blob, current.as_ref()))
+        {
             continue;
         }
         if current.is_some() && !can_replace(link, &receipts, path, origin, peer, current.as_ref())
@@ -309,6 +500,11 @@ async fn pull_folder(
             }
         }
         pending.push((path, blob));
+    }
+    if mirrored && !matching.is_empty() {
+        let _lock = wait_for_directory(&directory.join("write"))?;
+        let mut state = MirrorState::open(&directory, origin, peer)?;
+        state.observe(&matching)?;
     }
     progress.phase = "transferring".into();
     progress.direction = Some("download".into());
@@ -364,6 +560,16 @@ async fn pull_folder(
             require_revision(mesh, revision)?;
             let mut receipts: BTreeMap<String, Receipt> = read_json(&receipt_file)?;
             let current = local_blob(&root, path)?;
+            if mirrored {
+                mirror = Some(MirrorState::open(&directory, origin, peer)?);
+            }
+            if mirror
+                .as_ref()
+                .is_some_and(|mirror| mirror.suppresses(path, blob, current.as_ref()))
+            {
+                partial.remove()?;
+                continue;
+            }
             if current.as_ref() != Some(blob) {
                 let original = current.is_none()
                     || can_replace(link, &receipts, path, origin, peer, current.as_ref());
@@ -400,6 +606,9 @@ async fn pull_folder(
                         },
                     );
                     write_json(&receipt_file, &receipts)?;
+                    if let Some(mirror) = &mut mirror {
+                        mirror.observe(&BTreeMap::from([(path.clone(), blob.clone())]))?;
+                    }
                 }
             }
         }
@@ -413,7 +622,7 @@ async fn pull_folder(
             .collect();
         mesh.report(label, progress);
     }
-    if link.propagate_delete {
+    if !mirrored && link.propagate_delete == Some(true) {
         let _lock = lock_directory(&directory.join("write"))?;
         let _ledger = mesh.ledger_lock()?;
         require_revision(mesh, revision)?;
@@ -424,16 +633,8 @@ async fn pull_folder(
                 && !ignored(&filters, path, false)
                 && receipt.author == peer
                 && receipt.origin.as_ref() == Some(origin)
-                && local_blob(&root, path)?.as_ref() == Some(&receipt.blob)
+                && remove_unchanged(&directory, &root, &link.from, path, &receipt.blob)?
             {
-                let source = local_path(&root, path)?;
-                archive(&directory, path, "local", Some(&source))?;
-                ensure!(
-                    local_blob(&root, path)?.as_ref() == Some(&receipt.blob),
-                    "file changed before deletion"
-                );
-                remove(&root, path)?;
-                archive(&directory, path, &link.from, None)?;
                 confirmed.push(path.clone());
             }
         }
@@ -445,6 +646,27 @@ async fn pull_folder(
         }
     }
     Ok(())
+}
+
+fn remove_unchanged(
+    directory: &Path,
+    root: &Path,
+    author: &str,
+    path: &str,
+    blob: &Blob,
+) -> Result<bool> {
+    if local_blob(root, path)?.as_ref() != Some(blob) {
+        return Ok(false);
+    }
+    let source = local_path(root, path)?;
+    archive(directory, path, "local", Some(&source))?;
+    ensure!(
+        local_blob(root, path)?.as_ref() == Some(blob),
+        "file changed before deletion"
+    );
+    remove(root, path)?;
+    archive(directory, path, author, None)?;
+    Ok(true)
 }
 
 fn can_replace(
@@ -477,12 +699,20 @@ pub(super) fn archive_store(mesh: &Mesh, folder: &str) -> Result<Store> {
         !folder.contains('/'),
         "folder name must be a single component"
     );
-    let mounts: BTreeMap<String, PathBuf> = read_json(&mesh.directory.join("mounts.json"))?;
-    let root = mounts
-        .get(folder)
-        .context("folder has no approved local mount")?
-        .canonicalize()?;
-    Store::open_wait(&folder_state(mesh, folder, &root).join("archive"))
+    if let Some((_, policy)) = active(mesh)?
+        && let Ok(root) = configured_root(mesh, &policy, folder)
+    {
+        return Store::open_wait(&folder_state(mesh, folder, &root).join("archive"));
+    }
+    let mut archives = fs::read_dir(mesh.directory.join("folders").join(folder))?
+        .map(|entry| Ok(entry?.path().join("archive")))
+        .collect::<Result<Vec<_>>>()?;
+    archives.retain(|path| path.is_dir());
+    ensure!(
+        archives.len() == 1,
+        "configure the original folder path to select its archive"
+    );
+    Store::open_wait(&archives[0])
 }
 
 fn archive(directory: &Path, path: &str, author: &str, source: Option<&Path>) -> Result<()> {

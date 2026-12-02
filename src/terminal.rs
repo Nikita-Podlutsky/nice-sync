@@ -397,8 +397,6 @@ fn mesh_menu(
         "Статус сети и сообщения",
         "Отправить сообщение",
         "Редактировать общий конфиг",
-        "Применить конфиг сейчас",
-        "Подтвердить локальную папку",
         "Сетевые настройки",
         "Обновить из GitHub",
         "Отозвать устройство",
@@ -446,25 +444,16 @@ fn mesh_menu(
                 5 => {
                     edit_mesh_policy(state, settings.reduce_motion)?;
                 }
-                6 => {
-                    println!("Опубликована редакция {}", mesh::publish_draft(state)?);
-                    pause()?;
-                }
-                7 => mesh::mount(
-                    state,
-                    prompt("Имя папки из политики")?,
-                    Path::new(&prompt("Абсолютный путь на этом устройстве")?),
-                )?,
-                8 => edit_mesh_settings(state, settings, settings_file)?,
-                9 => {
+                6 => edit_mesh_settings(state, settings, settings_file)?,
+                7 => {
                     run_child(process.arg("update"), "обновление")?;
                     pause()?;
                 }
-                10 => {
+                8 => {
                     mesh::revoke(state, &prompt("Имя устройства для отзыва")?)?;
                     pause()?;
                 }
-                11 => {
+                9 => {
                     show_mesh_status(state)?;
                     let first = prompt("Первое устройство")?;
                     let second = prompt("Второе устройство")?;
@@ -474,7 +463,7 @@ fn mesh_menu(
             }
             Ok(())
         })();
-        if action == 12 {
+        if action == 10 {
             return Ok(());
         }
         if let Err(error) = result {

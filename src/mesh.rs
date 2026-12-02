@@ -98,12 +98,8 @@ struct Link {
     to: String,
     #[serde(default)]
     replace: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    propagate_delete: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    propagate_delete: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize, Default)]
@@ -114,6 +110,15 @@ struct Masks {
 }
 
 impl Folder {
+    fn mirror_deletes(&self, link: &Link) -> bool {
+        link.propagate_delete != Some(false)
+            && self.exchange.iter().any(|reverse| {
+                reverse.from == link.to
+                    && reverse.to == link.from
+                    && reverse.propagate_delete != Some(false)
+            })
+    }
+
     fn filters(&self, link: &Link) -> Result<Vec<Filter>> {
         let local = [
             self.device_filters.get(&link.from),
@@ -622,25 +627,6 @@ fn publish_revision(state: &Path, file: &Path, parents: Vec<String>) -> Result<S
     })
 }
 
-/// Approve one existing local path for use by folder policy.
-pub fn mount(state: &Path, folder: String, path: &Path) -> Result<()> {
-    validate_path(&folder)?;
-    ensure!(
-        !folder.contains('/'),
-        "folder name must be a single component"
-    );
-    let mesh = Mesh::open(state)?;
-    let _lock = mesh.ledger_lock()?;
-    ensure!(
-        path.is_absolute() && path.is_dir(),
-        "mount must be an existing absolute directory"
-    );
-    let file = mesh.directory.join("mounts.json");
-    let mut mounts: BTreeMap<String, PathBuf> = read_json(&file)?;
-    mounts.insert(folder, path.to_owned());
-    write_json(&file, &mounts)
-}
-
 /// Stop file exchange in both directions for the named pair, preserving mounts.
 pub fn pause_pair(state: &Path, first: &str, second: &str) -> Result<()> {
     let mesh = Mesh::open(state)?;
@@ -695,7 +681,8 @@ pub fn migrate_policy(file: &Path) -> Result<()> {
                     from: device.clone(),
                     to: share.host.clone(),
                     replace: true,
-                    propagate_delete: rule.propagate_delete,
+                    propagate_delete: (rule.mode == Mode::Mirror || rule.propagate_delete)
+                        .then_some(rule.propagate_delete),
                 });
             }
             if rule.mode.downloads() {
@@ -703,7 +690,10 @@ pub fn migrate_policy(file: &Path) -> Result<()> {
                     from: share.host.clone(),
                     to: device.clone(),
                     replace: true,
-                    propagate_delete: rule.mode == Mode::Checkout || rule.propagate_delete,
+                    propagate_delete: (rule.mode == Mode::Mirror
+                        || rule.mode == Mode::Checkout
+                        || rule.propagate_delete)
+                        .then_some(rule.mode == Mode::Checkout || rule.propagate_delete),
                 });
             }
             if !rule.filters.is_empty() {

@@ -48,7 +48,6 @@ enum Action {
     Save(String, String),
     Pause(String, String),
     Message(String),
-    Mount(String, String),
 }
 
 enum Outcome {
@@ -106,10 +105,6 @@ async fn execute(state: &Path, action: Action) -> Result<Outcome> {
             mesh::message(state, text)?;
             Outcome::Notice("Сообщение добавлено к ближайшему обмену.")
         }
-        Action::Mount(folder, path) => {
-            mesh::mount(state, folder, Path::new(&path))?;
-            Outcome::Notice("Локальная папка подтверждена.")
-        }
     })
 }
 
@@ -131,8 +126,6 @@ struct Desktop {
     invitation: Option<(String, Option<qrcode::QrCode>, Instant)>,
     first: String,
     second: String,
-    folder: String,
-    folder_path: String,
     original: String,
     policy: String,
     policy_loaded: bool,
@@ -159,8 +152,6 @@ impl Desktop {
             invitation: None,
             first: String::new(),
             second: String::new(),
-            folder: String::new(),
-            folder_path: String::new(),
             original: String::new(),
             policy: String::new(),
             policy_loaded: false,
@@ -399,20 +390,7 @@ impl Desktop {
                 self.notice = format!("{error:#}");
             }
         }
-        ui.separator();
-        ui.heading("Подтверждённая папка");
-        ui.add(egui::TextEdit::singleline(&mut self.folder).hint_text("Имя папки в конфиге"));
-        ui.add(
-            egui::TextEdit::singleline(&mut self.folder_path)
-                .hint_text("Абсолютный путь на этом устройстве")
-                .desired_width(400.0),
-        );
-        ui.add_enabled(
-            !self.folder.trim().is_empty() && !self.folder_path.trim().is_empty(),
-            egui::Button::new("Подтвердить путь"),
-        )
-        .clicked()
-        .then(|| Action::Mount(self.folder.trim().into(), self.folder_path.trim().into()))
+        None
     }
 
     fn messages(&mut self, ui: &mut egui::Ui) -> Option<Action> {

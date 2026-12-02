@@ -211,8 +211,6 @@ enum Mesh {
         version: u64,
         destination: PathBuf,
     },
-    /// Approve a local path for a named folder.
-    Mount { folder: String, path: PathBuf },
     /// Create or reopen a local policy draft.
     Draft,
     /// Open the shared policy in the system editor.
@@ -312,7 +310,6 @@ async fn run() -> Result<()> {
                 version,
                 destination,
             } => mesh::restore(&state, &folder, &path, version, &destination)?,
-            Mesh::Mount { folder, path } => mesh::mount(&state, folder, &path)?,
             Mesh::Draft => println!("{}", mesh::draft(&state)?.display()),
             Mesh::Edit => terminal::edit_mesh_policy(&state, false)?,
             Mesh::PublishDraft => println!("{}", mesh::publish_draft(&state)?),

@@ -116,7 +116,14 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
         "alpha",
         &["init", "friends", "alpha", "--direct", &addresses[0]],
     )?;
-    for suffix in ["beta-out", "gamma-in", "gamma-out", "beta-in"] {
+    for suffix in [
+        "beta-out",
+        "gamma-in",
+        "gamma-out",
+        "beta-in",
+        "beta-mirror",
+        "gamma-mirror",
+    ] {
         fs::create_dir(root.join(suffix))?;
     }
     fs::write(root.join("beta-out/notes.txt"), "from beta")?;
@@ -159,18 +166,6 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     drop(alpha);
     let invite = run(root, "beta", &["invite", "gamma"])?;
     run(root, "gamma", &["join", &invite, "--direct", &addresses[2]])?;
-    for (node, folder, path) in [
-        ("beta", "left", "beta-out"),
-        ("beta", "right", "beta-in"),
-        ("gamma", "left", "gamma-in"),
-        ("gamma", "right", "gamma-out"),
-    ] {
-        run(
-            root,
-            node,
-            &["mount", folder, root.join(path).to_str().unwrap()],
-        )?;
-    }
     let gamma = launch("gamma", 2)?;
     until(|| Ok(status(root, "gamma")?["configs"].get(&first).is_some()))?;
 
@@ -179,6 +174,7 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
         serde_json::to_vec(&json!({
             "left": {"paths": {"beta": root.join("beta-out"), "gamma": root.join("gamma-in")}, "exchange": [{"from":"beta","to":"gamma","replace":true,"propagate_delete":true}], "ignore_files":["*.tmp"]},
             "right": {"paths": {"beta": root.join("beta-in"), "gamma": root.join("gamma-out")}, "exchange": [{"from":"gamma","to":"beta"}]},
+            "mirror": {"paths": {"beta": root.join("beta-mirror"), "gamma": root.join("gamma-mirror")}, "exchange": [{"from":"gamma","to":"beta","replace":true},{"from":"beta","to":"gamma","replace":true}]},
         "other-platform": {"paths": {"alpha": "C:/share", "beta": "/srv/share"}, "exchange": []},
         }))?,
     )?;
@@ -228,7 +224,28 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
         ],
     )?;
     assert_eq!(fs::read_to_string(restored)?, "from beta");
+    fs::remove_file(root.join("gamma-out/reply.txt"))?;
+    for path in ["removed-at-source", "removed-at-replica", "offline-edit"] {
+        fs::write(root.join("beta-mirror").join(path), path)?;
+    }
+    until(|| {
+        Ok(["removed-at-source", "removed-at-replica", "offline-edit"]
+            .iter()
+            .all(|path| root.join("gamma-mirror").join(path).is_file()))
+    })?;
+    fs::remove_file(root.join("beta-mirror/removed-at-source"))?;
+    fs::remove_file(root.join("gamma-mirror/removed-at-replica"))?;
+    until(|| {
+        Ok(!root.join("gamma-mirror/removed-at-source").exists()
+            && !root.join("beta-mirror/removed-at-replica").exists())
+    })?;
+    assert!(
+        root.join("beta-in/reply.txt").is_file(),
+        "one-way archive keeps its copy"
+    );
     drop((beta, gamma));
+    fs::remove_file(root.join("beta-mirror/offline-edit"))?;
+    fs::write(root.join("gamma-mirror/offline-edit"), "independent edit")?;
 
     let branch_a = run(root, "beta", &["publish", config_path, "--base", &second])?;
     let branch_b = run(root, "gamma", &["publish", config_path, "--base", &second])?;
@@ -250,6 +267,19 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
         ],
     )?;
     until(|| Ok(status(root, "beta")?["configs"].get(&resolved).is_some()))?;
+    until(|| {
+        Ok(fs::read_to_string(root.join("beta-mirror/offline-edit"))
+            .is_ok_and(|text| text == "independent edit"))
+    })?;
+    for node in ["beta", "gamma"] {
+        for path in ["removed-at-source", "removed-at-replica"] {
+            assert!(!root.join(format!("{node}-mirror/{path}")).exists());
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("gamma-mirror/offline-edit"))?,
+        "independent edit"
+    );
     let _alpha = launch("alpha", 0)?;
     until(|| Ok(status(root, "alpha")?["configs"].get(&resolved).is_some()))?;
     assert_eq!(status(root, "beta")?["conflict"], false);
