@@ -1,7 +1,9 @@
 mod enrollment;
 mod files;
+mod policy_file;
 
 pub use enrollment::{init, invite, join};
+pub use policy_file::{draft, edit_draft, publish_draft, save_draft, validate_draft};
 
 use crate::{
     access,
@@ -11,7 +13,8 @@ use crate::{
     wire,
 };
 use anyhow::{Context, Result, ensure};
-use iroh::{EndpointAddr, EndpointId, SecretKey, Signature, endpoint::Connection};
+use futures_util::StreamExt;
+use iroh::{EndpointAddr, EndpointId, SecretKey, Signature, Watcher, endpoint::Connection};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,8 +37,8 @@ struct Setup {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Member {
-    key: EndpointId,
+pub struct Member {
+    pub key: EndpointId,
     address: Option<SocketAddr>,
 }
 
@@ -75,7 +78,7 @@ enum Event {
 
 type Policy = BTreeMap<String, Folder>;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Folder {
     paths: BTreeMap<String, PathBuf>,
@@ -88,7 +91,7 @@ struct Folder {
     device_filters: BTreeMap<String, Masks>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Link {
     from: String,
@@ -103,7 +106,7 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, PartialEq, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Masks {
     files: Vec<String>,
@@ -312,6 +315,12 @@ impl Mesh {
     }
 
     fn append(&self, history: &mut History, event: Event, nonce: [u8; 32]) -> Result<String> {
+        ensure!(
+            self.directory_from(history)
+                .values()
+                .any(|member| member.key == self.key.public()),
+            "local participant has been revoked"
+        );
         let content = Content {
             network: self.domain.clone(),
             event,
@@ -371,16 +380,7 @@ impl Mesh {
             return Ok(false);
         }
         let authorized = reachable_keys(&self.setup, history, |_, _| true);
-        let mut known_names: BTreeSet<&str> =
-            self.setup.members.keys().map(String::as_str).collect();
-        known_names.extend(
-            history
-                .values()
-                .filter_map(|revision| match &revision.content.event {
-                    Event::Member { name, .. } => Some(name.as_str()),
-                    _ => None,
-                }),
-        );
+        let known_names = self.policy_names(history);
         for revision in history.values() {
             ensure!(authorized.contains(&revision.author), "unknown author");
             if let Event::Revoke { member, seen } = &revision.content.event {
@@ -411,6 +411,22 @@ impl Mesh {
             "mesh history exceeds the exchange limit"
         );
         Ok(true)
+    }
+
+    fn policy_names<'a>(&'a self, history: &'a History) -> BTreeSet<&'a str> {
+        self.setup
+            .members
+            .keys()
+            .map(String::as_str)
+            .chain(
+                history
+                    .values()
+                    .filter_map(|revision| match &revision.content.event {
+                        Event::Member { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    }),
+            )
+            .collect()
     }
 }
 
@@ -625,48 +641,43 @@ pub fn mount(state: &Path, folder: String, path: &Path) -> Result<()> {
     write_json(&file, &mounts)
 }
 
-/// Open a durable policy draft with its original base revisions.
-pub fn draft(state: &Path) -> Result<PathBuf> {
+/// Stop file exchange in both directions for the named pair, preserving mounts.
+pub fn pause_pair(state: &Path, first: &str, second: &str) -> Result<()> {
     let mesh = Mesh::open(state)?;
     let _lock = mesh.ledger_lock()?;
-    let file = mesh.directory.join("draft.json");
-    if !file.try_exists()? {
-        let history = mesh.load()?;
-        let tips = heads(&mesh.setup, &history);
-        ensure!(
-            tips.len() <= 1,
-            "multiple config heads; merge explicitly with mesh publish --base"
-        );
-        let folders = tips
-            .iter()
-            .next()
-            .and_then(|id| match &history[id].content.event {
-                Event::Config { folders, .. } => Some(folders.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        write_json(&mesh.directory.join("draft-base.json"), &tips)?;
-        crate::store::write_text(&file, &serde_json::to_string_pretty(&folders)?)?;
+    let mut history = mesh.load()?;
+    let members = mesh.directory_from(&history);
+    ensure!(
+        first != second && members.contains_key(first) && members.contains_key(second),
+        "choose two different participants in this network"
+    );
+    let parents = heads(&mesh.setup, &history);
+    let id = parents
+        .iter()
+        .next()
+        .context("no configuration published")?;
+    ensure!(
+        parents.len() == 1,
+        "resolve the configuration conflict first"
+    );
+    let mut folders = policy_file::policy_at(&history, id)?.clone();
+    let mut removed = false;
+    for folder in folders.values_mut() {
+        let before = folder.exchange.len();
+        folder.exchange.retain(|link| {
+            !((link.from == first && link.to == second)
+                || (link.from == second && link.to == first))
+        });
+        removed |= folder.exchange.len() != before;
     }
-    Ok(file)
-}
-
-pub fn validate_draft(state: &Path, source: &str) -> Result<()> {
-    let mesh = Mesh::open(state)?;
-    let members = mesh.members()?;
-    mesh.validate_policy(
-        &serde_json::from_str(source)?,
-        &members.keys().map(String::as_str).collect(),
-    )
-}
-
-pub fn publish_draft(state: &Path) -> Result<String> {
-    let mesh = Mesh::open(state)?;
-    let base = read_json::<Option<Vec<String>>>(&mesh.directory.join("draft-base.json"))?
-        .context("open a draft before publishing")?;
-    let id = publish_revision(state, &mesh.directory.join("draft.json"), base)?;
-    write_json(&mesh.directory.join("draft-base.json"), &[&id])?;
-    Ok(id)
+    if removed {
+        mesh.append(
+            &mut history,
+            Event::Config { parents, folders },
+            SecretKey::generate().to_bytes(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Translate the old rules into explicit per-folder directions without changing live state.
@@ -765,7 +776,25 @@ pub fn message(state: &Path, text: String) -> Result<()> {
     Ok(())
 }
 
-pub fn status(state: &Path) -> Result<()> {
+#[derive(Serialize)]
+pub struct MeshStatus {
+    pub network: String,
+    pub device: EndpointId,
+    pub conflict: bool,
+    configs: BTreeMap<String, Policy>,
+    pub members: BTreeMap<String, Member>,
+    pub folders: BTreeMap<String, FolderProgress>,
+    pub messages: Vec<MeshMessage>,
+}
+
+#[derive(Serialize)]
+pub struct MeshMessage {
+    pub id: String,
+    pub author: EndpointId,
+    pub text: String,
+}
+
+pub fn snapshot(state: &Path) -> Result<MeshStatus> {
     let mesh = Mesh::open(state)?;
     let history = mesh.load()?;
     let tips = heads(&mesh.setup, &history);
@@ -778,30 +807,34 @@ pub fn status(state: &Path) -> Result<()> {
     for (id, revision) in &history {
         match &revision.content.event {
             Event::Config { folders, .. } if tips.contains(id) => {
-                configs.insert(id, folders);
+                configs.insert(id.clone(), folders.clone());
             }
             Event::Message(text)
                 if authors.contains(&revision.author)
                     && permitted_revision(&retired, id, revision.author) =>
             {
-                messages
-                    .push(serde_json::json!({"id": id, "author": revision.author, "text": text}))
+                messages.push(MeshMessage {
+                    id: id.clone(),
+                    author: revision.author,
+                    text: text.clone(),
+                });
             }
             _ => {}
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "network": mesh.setup.network,
-            "device": mesh.key.public(),
-            "conflict": tips.len() > 1,
-            "configs": configs,
-            "members": mesh.directory_from(&history),
-            "folders": progress(state)?,
-            "messages": messages,
-        }))?
-    );
+    Ok(MeshStatus {
+        network: mesh.setup.network.clone(),
+        device: mesh.key.public(),
+        conflict: tips.len() > 1,
+        configs,
+        members: mesh.directory_from(&history),
+        folders: progress(state)?,
+        messages,
+    })
+}
+
+pub fn status(state: &Path) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&snapshot(state)?)?);
     Ok(())
 }
 
@@ -833,6 +866,12 @@ pub async fn run_until(
 ) -> Result<()> {
     let mesh = Arc::new(Mesh::open(state)?);
     let _runtime = lock_directory(&state.join("runtime"))?;
+    let listener = mesh.directory.join("listener.json");
+    match std::fs::remove_file(&listener) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let members = mesh.members()?;
     let (name, local) = members
         .iter()
@@ -845,18 +884,38 @@ pub async fn run_until(
         &mesh.directory.join("progress.json"),
         &BTreeMap::<String, FolderProgress>::new(),
     )?;
+    let mut watcher = endpoint.watch_addr();
+    let mut advertised = watcher.get();
+    write_json(&listener, &advertised)?;
     ready(name, &mesh.setup.network)?;
-    tokio::pin!(stop);
-    write_json(&mesh.directory.join("listener.json"), &endpoint.addr())?;
+    let addresses = watcher.stream();
+    tokio::pin!(stop, addresses);
     let mut outgoing = tokio::task::JoinSet::new();
     let mut active = BTreeSet::new();
     let mut refresh = tokio::time::interval(interval);
+    let mut policy_error = None;
     loop {
         tokio::select! {
             _ = &mut stop => break,
+            Some(address) = addresses.next() => {
+                if address != advertised {
+                    if let Err(error) = write_json(&listener, &address) {
+                        eprintln!("Mesh listener: {error:#}");
+                    } else {
+                        advertised = address;
+                    }
+                }
+            }
             _ = refresh.tick() => {
                 let current = mesh.members()?;
                 ensure!(current.values().any(|member| member.key == mesh.key.public()), "local participant has been revoked");
+                let error = policy_file::refresh(&mesh).err().map(|error| format!("{error:#}"));
+                if error != policy_error {
+                    if let Some(error) = &error {
+                        eprintln!("Mesh policy: {error}");
+                    }
+                    policy_error = error;
+                }
                 for member in current.into_values() {
                     if member.key == mesh.key.public() || !active.insert(member.key) {
                         continue;
@@ -894,6 +953,7 @@ pub async fn run_until(
     }
     outgoing.shutdown().await;
     endpoint.close().await;
+    std::fs::remove_file(listener)?;
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+mod editor;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -175,7 +176,7 @@ impl Drop for Session {
     }
 }
 
-pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
+pub fn run(state: Option<PathBuf>, home: Option<PathBuf>, legacy: bool) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "the menu requires an interactive terminal; run nice-sync --help for commands"
@@ -185,7 +186,10 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
     fs::create_dir_all(&state)?;
     let settings_file = state.join("terminal.json");
     let log = state.join("terminal.log");
-    let mut settings: Settings = read_json(&settings_file)?;
+    let mut settings = read_json::<Option<Settings>>(&settings_file)?.unwrap_or_else(|| Settings {
+        interval: if legacy { 10 } else { 2 },
+        ..Settings::default()
+    });
     let executable = env::current_exe()?;
     let command = || {
         let mut command = Command::new(&executable);
@@ -194,6 +198,45 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
     };
     if mesh::configured(&state) {
         return mesh_menu(&state, command, &settings_file, &mut settings);
+    }
+    if !legacy {
+        let actions = ["Создать сеть", "Войти по приглашению", "Выход"];
+        let mut cursor = 0;
+        loop {
+            let Some(action) = workspace::menu(
+                "Nice Sync\nПодключение",
+                &actions,
+                &mut cursor,
+                &state,
+                settings.reduce_motion,
+            )?
+            else {
+                return Ok(());
+            };
+            let result = match action {
+                0 => (|| {
+                    let network = prompt("Название сети")?;
+                    let device = prompt("Имя этого устройства")?;
+                    mesh::init(&state, network, device, enrollment_address()?)
+                })(),
+                1 => (|| {
+                    let mut process = command();
+                    process.args(["mesh", "join"]);
+                    if let Some(address) = enrollment_address()? {
+                        process.arg("--direct").arg(address.to_string());
+                    }
+                    run_child(&mut process, "подключение")
+                })(),
+                _ => return Ok(()),
+            };
+            if let Err(error) = result {
+                eprintln!("{error:#}");
+                pause()?;
+            }
+            if mesh::configured(&state) {
+                return mesh_menu(&state, command, &settings_file, &mut settings);
+            }
+        }
     }
     let mut session = Session::default();
     let mut cursor = 0;
@@ -256,7 +299,9 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
                 4 => edit_settings(&mut settings, &settings_file, &work)?,
                 5 => {
                     let file = config_file(&settings.config, &state, &work)?;
-                    workspace::edit(&file, &state, settings.reduce_motion)?;
+                    if !editor::open(&file)? {
+                        workspace::edit(&file, &state, settings.reduce_motion)?;
+                    }
                 }
                 6 => {
                     let file = config_file(&settings.config, &state, &work)?;
@@ -327,6 +372,17 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>) -> Result<()> {
     }
 }
 
+fn enrollment_address() -> Result<Option<SocketAddr>> {
+    let address = prompt("Локальный IP:порт этого устройства (Enter — автоматически)")?;
+    if address.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            address.parse().context("Укажите собственный IP:порт")?,
+        ))
+    }
+}
+
 fn mesh_menu(
     state: &Path,
     command: impl Fn() -> Command,
@@ -335,17 +391,18 @@ fn mesh_menu(
 ) -> Result<()> {
     let mut cursor = 0;
     let actions = [
-        "Запустить равноправный обмен",
+        "Запустить фоновый обмен",
         "Остановить фоновый обмен",
-        "Пригласить устройство",
+        "Пригласить устройство (QR)",
         "Статус сети и сообщения",
         "Отправить сообщение",
-        "Редактировать общую политику",
-        "Опубликовать черновик",
+        "Редактировать общий конфиг",
+        "Применить конфиг сейчас",
         "Подтвердить локальную папку",
         "Сетевые настройки",
         "Обновить из GitHub",
         "Отозвать устройство",
+        "Остановить обмен файлами пары",
         "Выход",
     ];
     loop {
@@ -375,21 +432,19 @@ fn mesh_menu(
                 }
                 1 => crate::background::stop(state)?,
                 2 => {
-                    println!("{}", mesh::invite(state, prompt("Имя нового устройства")?)?);
+                    let code = mesh::invite(state, prompt("Имя нового устройства")?)?;
+                    crate::show_invitation(&code, true)?;
                     pause()?;
                 }
                 3 => {
-                    mesh::status(state)?;
+                    show_mesh_status(state)?;
                     pause()?;
                 }
                 4 => {
                     mesh::message(state, prompt("Сообщение для участников")?)?;
                 }
                 5 => {
-                    let file = mesh::draft(state)?;
-                    workspace::edit_with(&file, state, settings.reduce_motion, |source| {
-                        mesh::validate_draft(state, source)
-                    })?;
+                    edit_mesh_policy(state, settings.reduce_motion)?;
                 }
                 6 => {
                     println!("Опубликована редакция {}", mesh::publish_draft(state)?);
@@ -409,11 +464,17 @@ fn mesh_menu(
                     mesh::revoke(state, &prompt("Имя устройства для отзыва")?)?;
                     pause()?;
                 }
+                11 => {
+                    show_mesh_status(state)?;
+                    let first = prompt("Первое устройство")?;
+                    let second = prompt("Второе устройство")?;
+                    mesh::pause_pair(state, &first, &second)?;
+                }
                 _ => {}
             }
             Ok(())
         })();
-        if action == 11 {
+        if action == 12 {
             return Ok(());
         }
         if let Err(error) = result {
@@ -421,6 +482,45 @@ fn mesh_menu(
             pause()?;
         }
     }
+}
+
+pub fn edit_mesh_policy(state: &Path, reduced: bool) -> Result<()> {
+    mesh::edit_draft(state, |file| {
+        if !editor::open(file)? {
+            workspace::edit_with(file, state, reduced, |source| {
+                mesh::validate_draft(state, source)
+            })?;
+        }
+        Ok(())
+    })
+}
+
+fn show_mesh_status(state: &Path) -> Result<()> {
+    let status = mesh::snapshot(state)?;
+    println!("Сеть {}", status.network.escape_debug());
+    for (name, member) in &status.members {
+        let local = if member.key == status.device {
+            " · это устройство"
+        } else {
+            ""
+        };
+        println!("  {name}{local}");
+    }
+    if status.conflict {
+        println!("Конфликт конфига. Перечислите все редакции через mesh status и объедините их.");
+    }
+    if !status.messages.is_empty() {
+        println!("Сообщения сети");
+        for message in &status.messages {
+            let author = status
+                .members
+                .iter()
+                .find(|(_, member)| member.key == message.author)
+                .map_or("Бывший участник", |(name, _)| name);
+            println!("  {author} · {}", message.text.escape_debug());
+        }
+    }
+    Ok(())
 }
 
 fn edit_mesh_settings(state: &Path, settings: &mut Settings, file: &Path) -> Result<()> {

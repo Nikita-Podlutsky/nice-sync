@@ -17,6 +17,8 @@ use std::{
 };
 
 mod background;
+#[cfg(feature = "gui")]
+mod desktop;
 mod terminal;
 mod update;
 
@@ -41,7 +43,13 @@ enum Command {
         operation: Mesh,
     },
     /// Open the terminal menu (also the default with no subcommand).
-    Menu,
+    Menu {
+        #[arg(long, hide = true)]
+        legacy: bool,
+    },
+    /// Open the graphical workspace for the shared network.
+    #[command(hide = !cfg!(feature = "gui"))]
+    Gui,
     /// Build and install the latest GitHub version on Windows or Linux.
     Update,
     /// Keep and inspect local file versions.
@@ -140,7 +148,7 @@ enum Command {
     BackgroundWorker,
 }
 
-#[derive(clap::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Default, clap::Args, serde::Serialize, serde::Deserialize)]
 struct SyncOptions {
     /// Read this local configuration before each synchronization pass.
     #[arg(long, conflicts_with = "follow_config")]
@@ -179,7 +187,12 @@ enum Mesh {
     /// Revoke a participant and distribute the revocation.
     Revoke { device: String },
     /// Issue a one-use mesh invitation from this participant.
-    Invite { device: String },
+    Invite {
+        device: String,
+        /// Display a QR code as well as a copyable invitation.
+        #[arg(long)]
+        qr: bool,
+    },
     /// Join with a mesh invitation, read from stdin if omitted.
     Join {
         code: Option<String>,
@@ -202,6 +215,8 @@ enum Mesh {
     Mount { folder: String, path: PathBuf },
     /// Create or reopen a local policy draft.
     Draft,
+    /// Open the shared policy in the system editor.
+    Edit,
     /// Publish the local draft against its original revision.
     PublishDraft,
     /// Show this device's public key for the shared participant list.
@@ -221,6 +236,8 @@ enum Mesh {
     },
     /// Queue a message for every participant.
     Message { text: String },
+    /// Remove file exchange in both directions for two participants.
+    PausePair { first: String, second: String },
     /// Show current configuration heads and messages.
     Status,
 }
@@ -244,17 +261,21 @@ enum Archive {
 
 async fn run() -> Result<()> {
     let Cli { state, command } = Cli::parse();
-    let command = command.unwrap_or(Command::Menu);
+    let command = command.unwrap_or(Command::Menu { legacy: false });
     let home = std::env::var_os("NICE_SYNC_HOME")
         .map(PathBuf::from)
         .or_else(std::env::home_dir);
-    if matches!(command, Command::Menu) {
-        return terminal::run(state, home);
+    if let Command::Menu { legacy } = command {
+        return terminal::run(state, home, legacy);
     }
     let state = state.unwrap_or_else(|| {
         if matches!(
             command,
-            Command::Start { .. } | Command::Status | Command::Stop | Command::Mesh { .. }
+            Command::Start { .. }
+                | Command::Status
+                | Command::Stop
+                | Command::Mesh { .. }
+                | Command::Gui
         ) && let Some(home) = home
         {
             return home.join(".nice-sync");
@@ -269,7 +290,7 @@ async fn run() -> Result<()> {
                 direct,
             } => mesh::init(&state, network, device, direct)?,
             Mesh::Revoke { device } => mesh::revoke(&state, &device)?,
-            Mesh::Invite { device } => println!("{}", mesh::invite(&state, device)?),
+            Mesh::Invite { device, qr } => show_invitation(&mesh::invite(&state, device)?, qr)?,
             Mesh::Join { code, direct } => {
                 let code = if let Some(code) = code {
                     code
@@ -293,6 +314,7 @@ async fn run() -> Result<()> {
             } => mesh::restore(&state, &folder, &path, version, &destination)?,
             Mesh::Mount { folder, path } => mesh::mount(&state, folder, &path)?,
             Mesh::Draft => println!("{}", mesh::draft(&state)?.display()),
+            Mesh::Edit => terminal::edit_mesh_policy(&state, false)?,
             Mesh::PublishDraft => println!("{}", mesh::publish_draft(&state)?),
             Mesh::Key => mesh::key(&state)?,
             Mesh::Run { direct, every } => {
@@ -300,9 +322,16 @@ async fn run() -> Result<()> {
             }
             Mesh::Publish { file, base } => mesh::publish(&state, &file, base)?,
             Mesh::Message { text } => mesh::message(&state, text)?,
+            Mesh::PausePair { first, second } => mesh::pause_pair(&state, &first, &second)?,
             Mesh::Status => mesh::status(&state)?,
         },
-        Command::Menu => unreachable!(),
+        Command::Menu { .. } => unreachable!(),
+        Command::Gui => {
+            #[cfg(feature = "gui")]
+            desktop::run(state)?;
+            #[cfg(not(feature = "gui"))]
+            bail!("reinstall Nice Sync with Cargo's --features gui to open a graphical window");
+        }
         Command::Update => update::run()?,
         Command::Archive { operation } => {
             let mut store = Store::open(&state)?;
@@ -400,15 +429,7 @@ async fn run() -> Result<()> {
                 )?
                 .encode()?
             };
-            println!("{code}");
-            if qr {
-                let qr = qrcode::QrCode::new(code.as_bytes())?;
-                print!(
-                    "{}",
-                    qr.render::<qrcode::render::unicode::Dense1x2>().build()
-                );
-                println!();
-            }
+            show_invitation(&code, qr)?;
         }
         Command::Join { code, sync } => {
             let code = match code {
@@ -535,6 +556,15 @@ async fn run() -> Result<()> {
                         && !options.p2p_only
                         && !options.show_route,
                     "mesh start accepts --direct and --every; use mesh publish to change folder policy"
+                );
+            } else {
+                ensure!(
+                    applied
+                        || options.follow_config
+                        || options.config.is_some()
+                        || options.publish_config.is_some()
+                        || options.share.is_some(),
+                    "create or join a network first with nice-sync"
                 );
             }
             options
@@ -975,6 +1005,40 @@ fn remote_file<'a>(host: &str, input: &'a str) -> Result<(&'a str, &'a str)> {
         "expected a file path"
     );
     Ok((share.context("missing share name")?, path))
+}
+
+fn show_invitation(code: &str, qr: bool) -> Result<()> {
+    println!("{code}");
+    if qr {
+        let qr = qrcode::QrCode::new(code.as_bytes())?;
+        let image = qr.render::<qrcode::render::unicode::Dense1x2>().build();
+        let mut output = io::stdout().lock();
+        if io::stdout().is_terminal() {
+            use crossterm::{execute, style::*};
+            if let Ok((columns, _)) = crossterm::terminal::size()
+                && qr.width() + 8 > usize::from(columns)
+            {
+                eprintln!(
+                    "Widen the terminal to {} columns to display the QR code.",
+                    qr.width() + 8
+                );
+                return Ok(());
+            }
+            for line in image.lines() {
+                execute!(
+                    output,
+                    SetForegroundColor(Color::Black),
+                    SetBackgroundColor(Color::White),
+                    Print(line),
+                    ResetColor,
+                    Print("\r\n")
+                )?;
+            }
+        } else {
+            writeln!(output, "{image}")?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]

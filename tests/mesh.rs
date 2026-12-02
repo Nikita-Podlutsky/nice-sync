@@ -5,6 +5,7 @@ use std::{
     net::UdpSocket,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -50,6 +51,55 @@ fn status(root: &Path, node: &str) -> Result<Value> {
 }
 
 #[test]
+fn an_open_editor_keeps_its_base_while_saving_to_the_shared_ledger() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    run(root, "alpha", &["init", "friends", "alpha"])?;
+    let policy = root.join("policy.json");
+    let initial = json!({"base": {"paths": {"alpha": "/base"}, "exchange": []}});
+    fs::write(&policy, serde_json::to_vec(&initial)?)?;
+    let path = policy.to_str().context("test path is not UTF-8")?;
+    let base = run(root, "alpha", &["publish", path])?;
+
+    thread::scope(|scope| -> Result<()> {
+        let (opened, ready) = mpsc::channel();
+        let (closed, done) = mpsc::channel();
+        let editor = scope.spawn(|| {
+            nice_sync::mesh::edit_draft(&root.join("alpha"), move |file| {
+                opened.send(file.to_owned())?;
+                done.recv_timeout(Duration::from_secs(15))?;
+                Ok(())
+            })
+        });
+        let draft = ready.recv_timeout(Duration::from_secs(5))?;
+        let remote = json!({"remote": {"paths": {"alpha": "/remote"}, "exchange": []}});
+        fs::write(&policy, serde_json::to_vec(&remote)?)?;
+        let revision = run(root, "alpha", &["publish", path, "--base", &base])?;
+        run(root, "alpha", &["draft"])?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&draft)?)?,
+            initial
+        );
+
+        let local = json!({"local": {"paths": {"alpha": "/local"}, "exchange": []}});
+        fs::write(&draft, serde_json::to_vec(&local)?)?;
+        run(root, "alpha", &["draft"])?;
+        let snapshot = status(root, "alpha")?;
+        assert_eq!(snapshot["conflict"], true);
+        assert_eq!(snapshot["configs"][revision], remote);
+        assert!(
+            snapshot["configs"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|value| value == &local)
+        );
+        closed.send(())?;
+        editor.join().unwrap()
+    })
+}
+
+#[test]
 fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
@@ -92,9 +142,12 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     };
     let alpha = launch("alpha", 0)?;
     until(|| Ok(root.join("alpha/mesh/listener.json").exists()))?;
-    let invite = run(root, "alpha", &["invite", "beta"])?;
-    run(root, "beta", &["join", &invite, "--direct", &addresses[1]])?;
-    let replay = cli(root, "intruder").args(["join", &invite]).output()?;
+    let rendered = run(root, "alpha", &["invite", "beta", "--qr"])?;
+    let (invite, qr) = rendered.split_once('\n').context("missing invitation QR")?;
+    let invite = invite.trim_end();
+    assert!(invite.starts_with("NSM1-") && qr.contains('█'));
+    run(root, "beta", &["join", invite, "--direct", &addresses[1]])?;
+    let replay = cli(root, "intruder").args(["join", invite]).output()?;
     ensure!(
         !replay.status.success()
             && String::from_utf8_lossy(&replay.stderr).contains("already used"),
@@ -106,18 +159,18 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     drop(alpha);
     let invite = run(root, "beta", &["invite", "gamma"])?;
     run(root, "gamma", &["join", &invite, "--direct", &addresses[2]])?;
-    fs::write(
-        root.join("beta/mesh/mounts.json"),
-        serde_json::to_vec(&json!({
-            "left": root.join("beta-out"), "right": root.join("beta-in"),
-        }))?,
-    )?;
-    fs::write(
-        root.join("gamma/mesh/mounts.json"),
-        serde_json::to_vec(&json!({
-            "left": root.join("gamma-in"), "right": root.join("gamma-out"),
-        }))?,
-    )?;
+    for (node, folder, path) in [
+        ("beta", "left", "beta-out"),
+        ("beta", "right", "beta-in"),
+        ("gamma", "left", "gamma-in"),
+        ("gamma", "right", "gamma-out"),
+    ] {
+        run(
+            root,
+            node,
+            &["mount", folder, root.join(path).to_str().unwrap()],
+        )?;
+    }
     let gamma = launch("gamma", 2)?;
     until(|| Ok(status(root, "gamma")?["configs"].get(&first).is_some()))?;
 
@@ -200,6 +253,79 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     let _alpha = launch("alpha", 0)?;
     until(|| Ok(status(root, "alpha")?["configs"].get(&resolved).is_some()))?;
     assert_eq!(status(root, "beta")?["conflict"], false);
+    let draft = root.join(run(root, "alpha", &["draft"])?);
+    let mut policy: Value = serde_json::from_slice(&fs::read(&draft)?)?;
+    assert_eq!(policy["left"]["exchange"].as_array().unwrap().len(), 1);
+    fs::write(&draft, "{ incomplete")?;
+    run(root, "gamma", &["message", "invalid draft stays local"])?;
+    until(|| {
+        Ok(status(root, "alpha")?["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["text"] == "invalid draft stays local"))
+    })?;
+    assert_eq!(fs::read_to_string(&draft)?, "{ incomplete");
+    assert!(status(root, "alpha")?["configs"].get(&resolved).is_some());
+
+    policy["left"]["exchange"] = json!([]);
+    fs::write(&draft, serde_json::to_vec(&policy)?)?;
+    until(|| {
+        for node in ["alpha", "beta", "gamma"] {
+            let snapshot = status(root, node)?;
+            let configs = snapshot["configs"].as_object().unwrap();
+            if configs.len() != 1
+                || !configs
+                    .values()
+                    .all(|config| config["left"]["exchange"] == json!([]))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
+    let beta_file = run(root, "beta", &["draft"])?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(beta_file)?)?,
+        policy
+    );
+    fs::write(root.join("beta-out/after-policy.txt"), "must stay on beta")?;
+    fs::write(root.join("gamma-out/still-allowed.txt"), "still allowed")?;
+    until(|| Ok(root.join("beta-in/still-allowed.txt").exists()))?;
+    assert!(!root.join("gamma-in/after-policy.txt").exists());
+    run(root, "alpha", &["pause-pair", "beta", "gamma"])?;
+    until(|| {
+        for node in ["beta", "gamma"] {
+            let snapshot = status(root, node)?;
+            let configs = snapshot["configs"].as_object().unwrap();
+            if configs.len() != 1
+                || !configs
+                    .values()
+                    .all(|config| config["right"]["exchange"] == json!([]))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
+    fs::write(root.join("gamma-out/after-pause.txt"), "must stay on gamma")?;
+    run(root, "gamma", &["message", "files paused"])?;
+    until(|| {
+        Ok(status(root, "beta")?["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["text"] == "files paused"))
+    })?;
+    assert!(!root.join("beta-in/after-pause.txt").exists());
+    assert!(root.join("beta-in/still-allowed.txt").exists());
+    let paused = status(root, "alpha")?["configs"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
     drop(_alpha);
     drop(_beta);
     let _beta = Background::start(root, "beta", &addresses[1])?;
@@ -209,11 +335,7 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     };
     assert_eq!(phase()?["phase"], "mesh");
     // Offline alpha has not seen the revocation and can still write locally.
-    let unseen = run(
-        root,
-        "alpha",
-        &["publish", config_path, "--base", &resolved],
-    )?;
+    let unseen = run(root, "alpha", &["publish", config_path, "--base", &paused])?;
     run(root, "beta", &["revoke", "alpha"])?;
     until(|| Ok(status(root, "gamma")?["members"].get("alpha").is_none()))?;
     // Deliver the stale signed history through a known participant that has it.
@@ -232,7 +354,7 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     })?;
     let view = status(root, "beta")?;
     assert!(view["members"].get("alpha").is_none());
-    assert!(view["configs"].get(&resolved).is_some());
+    assert!(view["configs"].get(&paused).is_some());
     assert!(view["configs"].get(&unseen).is_none());
     Ok(())
 }

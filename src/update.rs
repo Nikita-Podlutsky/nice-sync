@@ -27,15 +27,18 @@ pub fn run() -> Result<()> {
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(cargo_name));
     println!("Building Nice Sync from GitHub (main)…");
-    let status = Command::new(cargo)
+    let mut command = Command::new(cargo);
+    command
         .args([
             "install", "--git", REPOSITORY, "--branch", "main", "--locked", "--root",
         ])
         .arg(staging.path())
         .arg("nice-sync")
-        .env("CARGO_TARGET_DIR", cache.join("target"))
-        .status()
-        .context("starting Cargo")?;
+        .env("CARGO_TARGET_DIR", cache.join("target"));
+    if cfg!(feature = "gui") {
+        command.args(["--features", "gui"]);
+    }
+    let status = command.status().context("starting Cargo")?;
     ensure!(status.success(), "Cargo update failed ({status})");
     let built = staging.path().join("bin").join(executable_name);
     fs::OpenOptions::new()

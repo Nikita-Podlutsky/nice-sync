@@ -60,6 +60,16 @@ fn active(mesh: &Mesh) -> Result<Option<(String, Policy)>> {
     Ok(Some((id, folders)))
 }
 
+fn require_revision(mesh: &Mesh, revision: &str) -> Result<()> {
+    let history = mesh.load()?;
+    let tips = heads(&mesh.setup, &history);
+    ensure!(
+        tips.len() == 1 && tips.contains(revision),
+        "configuration changed; retry the next exchange"
+    );
+    Ok(())
+}
+
 fn name(mesh: &Mesh, key: EndpointId) -> Result<String> {
     mesh.members()?
         .into_iter()
@@ -319,6 +329,7 @@ async fn pull_folder(
         progress.path = Some(path.clone());
         progress.completed_bytes += offset;
         while offset < blob.size {
+            require_revision(mesh, revision)?;
             let (answer, data) = wire::call(
                 connection,
                 &Request::Read {
@@ -346,13 +357,11 @@ async fn pull_folder(
             });
             mesh.report(label, progress);
         }
+        let source = partial.verified()?;
         {
             let _lock = lock_directory(&directory.join("write"))?;
-            let current_policy = active(mesh)?.context("configuration no longer active")?;
-            ensure!(
-                current_policy.0 == revision,
-                "configuration changed; retry the next exchange"
-            );
+            let _ledger = mesh.ledger_lock()?;
+            require_revision(mesh, revision)?;
             let mut receipts: BTreeMap<String, Receipt> = read_json(&receipt_file)?;
             let current = local_blob(&root, path)?;
             if current.as_ref() != Some(blob) {
@@ -363,7 +372,6 @@ async fn pull_folder(
                 } else {
                     conflict(&root, path, blob)?
                 };
-                let source = partial.verified()?;
                 let destination_path = local_path(&root, &destination)?;
                 ensure!(!destination_path.is_dir(), "destination is a directory");
                 let expected = if original { current.as_ref() } else { None };
@@ -407,10 +415,8 @@ async fn pull_folder(
     }
     if link.propagate_delete {
         let _lock = lock_directory(&directory.join("write"))?;
-        ensure!(
-            active(mesh)?.is_some_and(|current| current.0 == revision),
-            "configuration changed; retry the next exchange"
-        );
+        let _ledger = mesh.ledger_lock()?;
+        require_revision(mesh, revision)?;
         let mut receipts: BTreeMap<String, Receipt> = read_json(&receipt_file)?;
         let mut confirmed = Vec::new();
         for (path, receipt) in &receipts {

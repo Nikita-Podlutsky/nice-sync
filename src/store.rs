@@ -49,6 +49,19 @@ pub fn lock_directory(path: &Path) -> Result<File> {
     Ok(lock)
 }
 
+pub(crate) fn directory_in_use(path: &Path) -> Result<bool> {
+    Ok(try_lock_directory(path)?.is_none())
+}
+
+pub(crate) fn try_lock_directory(path: &Path) -> Result<Option<File>> {
+    let lock = open_lock(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn wait_for_directory(path: &Path) -> Result<File> {
     let lock = open_lock(path)?;
     lock.lock()
@@ -87,6 +100,26 @@ fn temporary_at(path: &Path) -> Result<NamedTempFile> {
 
 fn persist(temporary: NamedTempFile, path: &Path) -> Result<()> {
     temporary.as_file().sync_all()?;
+    #[cfg(windows)]
+    {
+        let mut temporary = temporary;
+        let mut retries = 5;
+        loop {
+            match temporary.persist(path) {
+                Ok(_) => break,
+                Err(error) if retries > 0 && matches!(error.error.raw_os_error(), Some(5 | 32)) => {
+                    // Windows can briefly deny replacing a file being read or scanned.
+                    temporary = error.file;
+                    retries -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("replacing {}", path.display()));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
     temporary.persist(path)?;
     #[cfg(unix)]
     if let Some(directory) = path.parent().filter(|path| !path.as_os_str().is_empty()) {

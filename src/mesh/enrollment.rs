@@ -1,7 +1,7 @@
 use super::{Event, History, Member, Mesh, PROTOCOL, Setup, files};
 use crate::{
     access,
-    store::{read_json, write_json},
+    store::{directory_in_use, read_json, write_json},
     wire,
 };
 use anyhow::{Context, Result, ensure};
@@ -75,6 +75,10 @@ pub fn invite(state: &Path, name: String) -> Result<String> {
     validate_name(&name)?;
     let mesh = Mesh::open(state)?;
     let _lock = mesh.ledger_lock()?;
+    ensure!(
+        directory_in_use(&state.join("runtime"))?,
+        "start the mesh before issuing an invitation"
+    );
     let issuer: EndpointAddr = read_json::<Option<_>>(&mesh.directory.join("listener.json"))?
         .context("start the mesh before issuing an invitation")?;
     ensure!(
@@ -82,6 +86,12 @@ pub fn invite(state: &Path, name: String) -> Result<String> {
         "listener belongs to another device"
     );
     let history = mesh.load()?;
+    ensure!(
+        mesh.directory_from(&history)
+            .values()
+            .any(|member| member.key == mesh.key.public()),
+        "inviter is no longer authorized"
+    );
     ensure!(
         !name_used(&mesh, &history, &name),
         "participant name is already reserved"
@@ -184,7 +194,7 @@ pub async fn join(state: &Path, code: &str, direct: Option<SocketAddr>) -> Resul
         endpoint.connect(invitation.issuer.clone(), PROTOCOL),
     )
     .await
-    .context("could not reach the inviting participant")??;
+    .context("could not reach the inviting participant in 25 seconds; check that it is running and that its UDP port is reachable")??;
     let request = files::Request::Enroll(Enrollment {
         token: invitation.token,
         address: direct,
