@@ -201,6 +201,10 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     );
     assert!(!root.join("beta-out/no-return.txt").exists());
     assert!(!root.join("gamma-in/excluded.tmp").exists());
+    let (_, entries) = nice_sync::mesh::browse_catalog(&root.join("gamma"), "beta", "left")?;
+    assert_eq!(entries["notes.txt"], 9);
+    assert!(!entries.contains_key("excluded.tmp"));
+    assert!(nice_sync::mesh::browse_catalog(&root.join("beta"), "gamma", "left").is_err());
     fs::write(root.join("beta-out/notes.txt"), "second version")?;
     until(|| {
         Ok(fs::read_to_string(root.join("gamma-in/notes.txt"))

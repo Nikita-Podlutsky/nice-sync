@@ -457,6 +457,22 @@ async fn pull_folder(
         blob.validate()?;
         ensure!(!ignored(&filters, path, false), "file is excluded");
     }
+    // Keep browsing independent of file installation, including interrupted transfers.
+    let catalog = Catalog {
+        revision: revision.to_owned(),
+        entries: files
+            .iter()
+            .map(|(path, blob)| (path.clone(), blob.size))
+            .collect(),
+    };
+    let index = directory.join(format!("catalog-{peer}.json"));
+    if read_json::<Option<Catalog>>(&index).ok().flatten().as_ref() != Some(&catalog)
+        && let Err(error) = fs::create_dir_all(&directory)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| write_json(&index, &catalog))
+    {
+        eprintln!("Не удалось сохранить список файлов {folder}: {error}");
+    }
     let mut mirror = if let Some((deleted, acknowledged)) = &deletions {
         let _lock = wait_for_directory(&directory.join("write"))?;
         let _ledger = mesh.ledger_lock()?;
@@ -683,6 +699,33 @@ fn can_replace(
                 && receipt.origin.as_deref() == Some(origin)
                 && current == Some(&receipt.blob)
         })
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+struct Catalog {
+    revision: String,
+    entries: BTreeMap<String, u64>,
+}
+
+pub fn browse_catalog(
+    state: &Path,
+    source: &str,
+    folder: &str,
+) -> Result<(std::time::SystemTime, BTreeMap<String, u64>)> {
+    let mesh = Mesh::open(state)?;
+    let (revision, policy) = active(&mesh)?.context("Нет единой редакции конфигурации")?;
+    let peer = mesh
+        .members()?
+        .get(source)
+        .context("Устройство отсутствует")?
+        .key;
+    permitted(&mesh, &policy, folder, peer, mesh.key.public())?;
+    let root = configured_root(&mesh, &policy, folder)?;
+    let index = folder_state(&mesh, folder, &root).join(format!("catalog-{peer}.json"));
+    let catalog = read_json::<Option<Catalog>>(&index)?
+        .filter(|c| c.revision == revision)
+        .context("Ожидается первый обмен по текущим правилам")?;
+    Ok((fs::metadata(index)?.modified()?, catalog.entries))
 }
 
 fn folder_state(mesh: &Mesh, folder: &str, root: &Path) -> PathBuf {

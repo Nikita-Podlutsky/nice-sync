@@ -18,47 +18,18 @@ use std::{
 };
 use unicode_width::UnicodeWidthChar;
 
-pub(super) const TEXT: Color = Color::Rgb {
-    r: 232,
-    g: 237,
-    b: 244,
-};
-const MUTED: Color = Color::Rgb {
-    r: 162,
-    g: 174,
-    b: 191,
-};
-pub(super) const DARK: Color = Color::Rgb {
-    r: 22,
-    g: 25,
-    b: 31,
-};
-const FOCUS: Color = Color::Rgb {
-    r: 45,
-    g: 55,
-    b: 72,
-};
-pub(super) const BLUE: Color = Color::Rgb {
-    r: 109,
-    g: 209,
-    b: 233,
-};
-const PURPLE: Color = Color::Rgb {
-    r: 202,
-    g: 175,
-    b: 251,
-};
-const AMBER: Color = Color::Rgb {
-    r: 244,
-    g: 197,
-    b: 117,
-};
-const CORAL: Color = Color::Rgb {
-    r: 255,
-    g: 153,
-    b: 148,
-};
-
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+pub(super) const TEXT: Color = rgb(242, 236, 227);
+const MUTED: Color = rgb(163, 156, 147);
+pub(super) const DARK: Color = rgb(8, 8, 8);
+const FOCUS: Color = rgb(57, 42, 33);
+pub(super) const ACCENT: Color = rgb(255, 111, 35);
+const COPPER: Color = rgb(220, 109, 53);
+const AMBER: Color = rgb(255, 177, 106);
+const CORAL: Color = rgb(255, 129, 94);
+mod instrument;
 struct Screen;
 
 impl Screen {
@@ -225,15 +196,22 @@ pub(super) fn menu(
     let summary = if context.starts_with("Равноправная сеть") {
         super::mesh_summary(state)
     } else {
-        Vec::new()
+        super::Summary::default()
     };
     let mut shown = Canvas::default();
     let mut pulse = 0;
+    let clock = std::time::Instant::now();
     let mut folder = String::new();
     let mut search: Option<String> = None;
     loop {
         let mut frame = Frame::new()?;
-        let wide = !welcome && frame.width >= 80;
+        let wide = !welcome && frame.width >= 76;
+        let mesh = context.starts_with("Равноправная сеть");
+        let phase = if reduced {
+            0.72
+        } else {
+            clock.elapsed().as_secs_f32() * 0.9
+        };
         let compact = frame.height < 12;
         let left = if welcome {
             frame.width.saturating_sub(46) / 2
@@ -241,12 +219,12 @@ pub(super) fn menu(
             2
         };
         let top = if welcome {
-            frame.height.saturating_sub(13) / 2
+            frame.height.saturating_sub(20) / 2
         } else {
             1
         };
         let width = if wide {
-            38
+            29
         } else {
             frame
                 .width
@@ -256,14 +234,17 @@ pub(super) fn menu(
         let start = if compact {
             1
         } else if welcome {
-            top + 5
+            top + if frame.height >= 21 { 13 } else { 5 }
         } else if wide {
             5
         } else {
             7
         };
         if !compact {
-            frame.line(left, top, width, BLUE, "↗↙  Nice Sync")?;
+            frame.line(left, top, width, ACCENT, "▞▞  N I C E   S Y N C")?;
+            if welcome && frame.height >= 21 {
+                frame.orbit(left, top + 4, width, phase)?;
+            }
             if welcome {
                 frame.line(
                     left,
@@ -285,10 +266,24 @@ pub(super) fn menu(
                     top + 1,
                     width,
                     MUTED,
-                    context.split("  ·  ").next().unwrap_or(context),
+                    if mesh {
+                        "Сеть устройств"
+                    } else {
+                        context.split("  ·  ").next().unwrap_or(context)
+                    },
                 )?;
                 if wide {
-                    frame.line(left, 4, width, MUTED, "ДЕЙСТВИЯ")?;
+                    frame.line(
+                        left,
+                        4,
+                        width,
+                        COPPER,
+                        if mesh {
+                            "НАВИГАЦИЯ"
+                        } else {
+                            "ДЕЙСТВИЯ"
+                        },
+                    )?;
                 }
             }
         }
@@ -303,29 +298,26 @@ pub(super) fn menu(
             folder.clone_from(first);
         }
         if !welcome && !compact {
-            if wide {
-                for (i, line) in summary.iter().take(3).enumerate() {
-                    frame.line(
-                        45,
-                        1 + i as u16,
-                        frame.width,
-                        if i == 0 { TEXT } else { MUTED },
-                        line,
-                    )?;
-                }
+            let panel = if wide { 36 } else { left };
+            let mut y = if wide { 5 } else { 3 };
+            if wide && mesh {
+                y = frame.dashboard(
+                    panel,
+                    &summary,
+                    phase,
+                    status.last_error.is_none()
+                        && (status.folders.is_empty()
+                            || frame.height >= 31
+                            || (frame.height >= 24
+                                && status.folders.values().all(|p| {
+                                    p.error.is_none() && p.conflicts == 0 && p.phase == "complete"
+                                }))),
+                )?;
             }
-            frame.transfer(
-                if wide { 45 } else { left },
-                if wide { 5 } else { 3 },
-                &status,
-                &folder,
-                pulse,
-                reduced,
-                wide,
-            )?;
+            frame.transfer(panel, y, &status, &folder, pulse, reduced, wide)?;
             if wide {
-                for y in 1..frame.height.saturating_sub(2) {
-                    frame.line(42, y, 1, FOCUS, "│")?;
+                for row in 1..frame.height.saturating_sub(2) {
+                    frame.line(32, row, 1, FOCUS, "│")?;
                 }
             }
         }
@@ -356,7 +348,7 @@ pub(super) fn menu(
         }
         for (row, &index) in filtered.iter().skip(first).take(visible).enumerate() {
             let chosen = filtered.get(active) == Some(&index);
-            frame.background = if chosen { BLUE } else { DARK };
+            frame.background = if chosen { ACCENT } else { DARK };
             let marker = if chosen { "›" } else { " " };
             let y = start + row as u16 * stride;
             if chosen {
@@ -367,17 +359,23 @@ pub(super) fn menu(
                 y,
                 width,
                 if chosen { DARK } else { TEXT },
-                &format!("{marker} {}", actions[index]),
+                &if mesh {
+                    format!(" {marker}  {:02}   {}", index + 1, actions[index])
+                } else {
+                    format!("{marker} {}", actions[index])
+                },
             )?;
         }
         frame.background = DARK;
         if let Some(query) = &search {
             frame.footer(&format!("/ {query}   Esc очистить"))?;
         } else {
-            frame.footer(if welcome || status.folders.is_empty() {
-                "↑↓ Выбор   Enter Открыть   / Поиск   Esc Выход"
+            frame.footer(if mesh && wide && status.folders.is_empty() {
+                "↑↓ Выбор   → Enter Открыть   1–8 Разделы   / Поиск   Esc Выход"
+            } else if welcome || status.folders.is_empty() {
+                "↑↓ Выбор   → Открыть   / Поиск   Esc Выход"
             } else {
-                "↑↓ Выбор   Enter Открыть   Tab Папка   / Поиск   Esc Выход"
+                "↑↓ Выбор   → Открыть   Tab Папка   / Поиск   Esc Выход"
             })?;
         }
         frame.render(&mut shown)?;
@@ -420,13 +418,17 @@ pub(super) fn menu(
             && key.kind != KeyEventKind::Release
         {
             match key.code {
+                KeyCode::Char(d @ '1'..='8') if mesh && search.is_none() => {
+                    *cursor = (d as u8 - b'1') as usize;
+                    return Ok(Some(*cursor));
+                }
                 KeyCode::Up if !filtered.is_empty() => {
                     *cursor = filtered[(active + filtered.len() - 1) % filtered.len()]
                 }
                 KeyCode::Down if !filtered.is_empty() => {
                     *cursor = filtered[(active + 1) % filtered.len()]
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter | KeyCode::Right => {
                     if let Some(&action) = filtered.get(active) {
                         *cursor = action;
                         return Ok(Some(action));
@@ -476,18 +478,18 @@ impl Frame {
         details: bool,
     ) -> Result<()> {
         let (phase, color) = match status.phase.as_str() {
-            "mesh" => ("Равноправный обмен", BLUE),
-            "syncing" => ("Обмен", BLUE),
+            "mesh" => ("Равноправный обмен", ACCENT),
+            "syncing" => ("Обмен", ACCENT),
             "stopping" => ("Завершается проход", AMBER),
             "waiting" if status.last_error.is_some() => ("Ожидание повтора", CORAL),
             "waiting" => ("Ожидание прохода", MUTED),
             "ready" | "starting" => ("Запуск", AMBER),
             _ => ("Фоновый обмен остановлен", MUTED),
         };
-        let spinner = if status.phase == "syncing" && !reduced {
+        let spinner = if matches!(status.phase.as_str(), "mesh" | "syncing") && !reduced {
             ["·", "∙", "●", "∙"][pulse]
         } else {
-            " "
+            "○"
         };
         let peer = if status.peer.is_empty() {
             String::new()
@@ -536,7 +538,7 @@ impl Frame {
                 } else if folder.phase == "complete" {
                     ("✓", MUTED)
                 } else {
-                    ("·", BLUE)
+                    ("·", ACCENT)
                 };
                 let focus = if name == selected { "›" } else { " " };
                 self.line(
@@ -565,8 +567,8 @@ impl Frame {
             ("complete", _) => ("Готово", MUTED),
             ("indexing", _) => ("Индексация", AMBER),
             ("comparing", _) => ("Сравнение", AMBER),
-            (_, Some("upload")) => ("Отправка", PURPLE),
-            (_, Some("download")) => ("Получение", BLUE),
+            (_, Some("upload")) => ("Отправка", COPPER),
+            (_, Some("download")) => ("Получение", ACCENT),
             _ => ("Передача", MUTED),
         };
         self.line(x, y, self.width, color, &format!("{name}  ·  {label}"))?;
@@ -689,7 +691,7 @@ pub(super) fn edit_with(
             2,
             0,
             frame.width,
-            BLUE,
+            ACCENT,
             &format!("Конфиг  /  {}", file.display()),
         )?;
         let status = background::snapshot(state)?;
@@ -740,7 +742,7 @@ pub(super) fn edit_with(
             let color = if text.trim_start().starts_with('#') {
                 MUTED
             } else if text.contains('{') || text.contains('}') {
-                PURPLE
+                COPPER
             } else {
                 TEXT
             };

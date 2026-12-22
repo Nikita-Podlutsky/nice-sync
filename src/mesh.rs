@@ -1,5 +1,6 @@
 mod enrollment;
 mod files;
+pub use files::browse_catalog;
 mod policy_file;
 
 pub use enrollment::{init, invite, join};
@@ -785,6 +786,28 @@ pub struct MeshMessage {
 }
 
 impl MeshStatus {
+    pub fn incoming(&self) -> Vec<(&str, &str, &Path)> {
+        let mut result = Vec::new();
+        if self.conflict {
+            return result;
+        }
+        for policy in self.configs.values() {
+            for (name, folder) in policy {
+                for link in &folder.exchange {
+                    if self
+                        .members
+                        .get(&link.to)
+                        .is_some_and(|m| m.key == self.device)
+                        && self.members.contains_key(&link.from)
+                        && let Some(root) = folder.paths.get(&link.from)
+                    {
+                        result.push((link.from.as_str(), name.as_str(), root.as_path()));
+                    }
+                }
+            }
+        }
+        result
+    }
     /// Only a single policy head can describe the active set of shares.
     pub fn configured_folders(&self) -> impl Iterator<Item = &str> {
         self.configs

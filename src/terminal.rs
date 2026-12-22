@@ -1,4 +1,5 @@
 mod editor;
+mod explorer;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -391,16 +392,13 @@ fn mesh_menu(
 ) -> Result<()> {
     let mut cursor = 0;
     let actions = [
-        "Запустить фоновый обмен",
-        "Остановить фоновый обмен",
-        "Пригласить устройство (QR)",
-        "Статус сети и сообщения",
-        "Отправить сообщение",
-        "Редактировать общий конфиг",
-        "Сетевые настройки",
-        "Обновить из GitHub",
-        "Отозвать устройство",
-        "Остановить обмен файлами пары",
+        "Обзор",
+        "Устройства",
+        "Файлы",
+        "Конфигурация",
+        "Настройки",
+        "Сообщения",
+        "Обновление",
         "Выход",
     ];
     loop {
@@ -417,6 +415,42 @@ fn mesh_menu(
         };
         let result = (|| -> Result<()> {
             let mut process = command();
+            let (title, items): (&str, &[(&str, usize)]) = match action {
+                0 => (
+                    "Обзор",
+                    &[
+                        ("Запустить фоновый обмен", 0),
+                        ("Остановить фоновый обмен", 1),
+                        ("Состояние сети", 3),
+                        ("Остановить обмен файлами пары", 9),
+                    ],
+                ),
+                1 => (
+                    "Устройства",
+                    &[
+                        ("Участники сети", 3),
+                        ("Пригласить устройство (QR)", 2),
+                        ("Отозвать доступ", 8),
+                    ],
+                ),
+                2 => return explorer::browse(state),
+                3 => (
+                    "Конфигурация",
+                    &[("Редактировать общий конфиг", 5), ("Входящие связи", 11)],
+                ),
+                4 => return edit_mesh_settings(state, settings, settings_file),
+                5 => ("Сообщения", &[("Читать сообщения", 12), ("Написать", 4)]),
+                6 => (
+                    "Обновление из GitHub",
+                    &[("Установить последнюю версию", 7)],
+                ),
+                _ => return Ok(()),
+            };
+            let labels = items.iter().map(|item| item.0).collect::<Vec<_>>();
+            let Some(i) = choose(title, &labels, &mut 0)? else {
+                return Ok(());
+            };
+            let action = items[i].1;
             match action {
                 0 => {
                     process
@@ -434,14 +468,15 @@ fn mesh_menu(
                     crate::show_invitation(&code, true)?;
                     pause()?;
                 }
-                3 => show_mesh_status(state)?,
+                3 | 12 => show_mesh_status(state, action == 12)?,
+                11 => explorer::browse(state)?,
                 4 => {
                     mesh::message(state, prompt("Сообщение для участников")?)?;
                 }
                 5 => {
                     edit_mesh_policy(state, settings.reduce_motion)?;
                 }
-                6 => edit_mesh_settings(state, settings, settings_file)?,
+
                 7 => {
                     run_child(process.arg("update"), "обновление")?;
                     pause()?;
@@ -451,7 +486,7 @@ fn mesh_menu(
             }
             Ok(())
         })();
-        if action == 10 {
+        if action == 7 {
             return Ok(());
         }
         if let Err(error) = result {
@@ -472,31 +507,43 @@ pub fn edit_mesh_policy(state: &Path, reduced: bool) -> Result<()> {
     })
 }
 
-fn mesh_summary(state: &Path) -> Vec<String> {
+#[derive(Default)]
+struct Summary {
+    lines: Vec<String>,
+    counts: Option<(usize, usize)>,
+}
+fn mesh_summary(state: &Path) -> Summary {
     let Ok(status) = mesh::snapshot(state) else {
-        return vec!["Нет данных сети".into()];
+        return Summary {
+            lines: vec!["Нет данных сети".into()],
+            counts: None,
+        };
     };
     let local = status
         .members
         .iter()
         .find(|(_, member)| member.key == status.device)
         .map_or("—", |(name, _)| name.as_str());
-    vec![
-        format!("Сеть   {}", status.network),
-        format!("Здесь  {local}"),
-        if status.conflict {
-            "Конфликт конфигурации".into()
-        } else {
-            format!(
-                "Устройств {} · Папок {}",
-                status.members.len(),
-                status.configured_folders().count()
-            )
-        },
-    ]
+    Summary {
+        counts: (!status.conflict)
+            .then(|| (status.members.len(), status.configured_folders().count())),
+        lines: vec![
+            format!("Сеть   {}", status.network),
+            format!("Здесь  {local}"),
+            if status.conflict {
+                "Конфликт конфигурации".into()
+            } else {
+                format!(
+                    "Устройств {} · Папок {}",
+                    status.members.len(),
+                    status.configured_folders().count()
+                )
+            },
+        ],
+    }
 }
 
-fn show_mesh_status(state: &Path) -> Result<()> {
+fn show_mesh_status(state: &Path, chat: bool) -> Result<()> {
     let status = mesh::snapshot(state)?;
     let mut rows = vec![];
     if status.conflict {
@@ -513,19 +560,33 @@ fn show_mesh_status(state: &Path) -> Result<()> {
     for name in status.configured_folders() {
         rows.push(format!("Папка        {name}"));
     }
-    for message in &status.messages {
-        let author = status
-            .members
-            .iter()
-            .find(|(_, member)| member.key == message.author)
-            .map_or("Бывший участник", |(name, _)| name);
-        rows.push(format!("{author}   ·   {}", message.text));
+    if chat {
+        rows.clear();
+        if status.messages.is_empty() {
+            rows.push("Сообщений пока нет".into());
+        }
+        for message in &status.messages {
+            let author = status
+                .members
+                .iter()
+                .find(|(_, member)| member.key == message.author)
+                .map_or("Бывший участник", |(name, _)| name);
+            rows.push(format!("{author}   ·   {}", message.text));
+        }
     }
     rows.push("Назад".into());
     let mut cursor = 0;
     let labels: Vec<_> = rows.iter().map(String::as_str).collect();
     while let Some(i) = choose(
-        &format!("{}  /  Обзор сети", status.network),
+        &format!(
+            "{}  /  {}",
+            status.network,
+            if chat {
+                "Сообщения"
+            } else {
+                "Обзор сети"
+            }
+        ),
         &labels,
         &mut cursor,
     )? {
@@ -822,7 +883,7 @@ fn wrap_text(text: &str, limit: usize) -> Vec<String> {
 
 fn choose(header: &str, rows: &[&str], selected: &mut usize) -> Result<Option<usize>> {
     use event::{MouseButton, MouseEventKind};
-    use workspace::{BLUE, DARK, TEXT};
+    use workspace::{ACCENT, DARK, TEXT};
     terminal::enable_raw_mode()?;
     let _screen = Screen;
     let mut out = io::stdout();
@@ -857,11 +918,11 @@ fn choose(header: &str, rows: &[&str], selected: &mut usize) -> Result<Option<us
         };
         queue!(out, SetBackgroundColor(DARK), Clear(ClearType::All))?;
         for (i, line) in heading.iter().take(shown).enumerate() {
-            paint(&mut out, top + i, line, BLUE, DARK)?;
+            paint(&mut out, top + i, line, ACCENT, DARK)?;
         }
         for (i, label) in rows.iter().skip(first).take(visible).enumerate() {
             if i + first == *selected {
-                paint(&mut out, start + i, &format!(" › {label}"), DARK, BLUE)?;
+                paint(&mut out, start + i, &format!(" › {label}"), DARK, ACCENT)?;
             } else {
                 paint(&mut out, start + i, &format!("   {label}"), TEXT, DARK)?;
             }
@@ -870,17 +931,17 @@ fn choose(header: &str, rows: &[&str], selected: &mut usize) -> Result<Option<us
             let hint = if rows[*selected].starts_with('[') {
                 "Пробел  Переключить"
             } else {
-                "Enter  Выбрать"
+                "→ Enter  Открыть"
             };
             paint(
                 &mut out,
                 start + visible + 1,
                 &format!(
-                    "↑↓  {hint}    Esc  Назад    {}/{}",
+                    "↑↓  {hint}    ← Esc  Назад    {}/{}",
                     *selected + 1,
                     rows.len()
                 ),
-                BLUE,
+                ACCENT,
                 DARK,
             )?;
         }
@@ -918,9 +979,9 @@ fn choose(header: &str, rows: &[&str], selected: &mut usize) -> Result<Option<us
             KeyCode::PageDown => *selected = (*selected + visible).min(rows.len() - 1),
             KeyCode::Home => *selected = 0,
             KeyCode::End => *selected = rows.len() - 1,
-            KeyCode::Enter => return Ok(Some(*selected)),
+            KeyCode::Right | KeyCode::Enter => return Ok(Some(*selected)),
             KeyCode::Char(' ') if rows[*selected].starts_with('[') => return Ok(Some(*selected)),
-            KeyCode::Esc => return Ok(None),
+            KeyCode::Esc | KeyCode::Left | KeyCode::Backspace => return Ok(None),
             _ => {}
         }
     }
@@ -938,8 +999,8 @@ mod dialog_tests {
         let dir = tempfile::tempdir().unwrap();
         mesh::init(dir.path(), "home".into(), "office".into(), None).unwrap();
         let summary = mesh_summary(dir.path());
-        assert!(summary[0].contains("home"));
-        assert!(summary[1].contains("office"));
-        assert_eq!(summary[2], "Устройств 1 · Папок 0");
+        assert!(summary.lines[0].contains("home"));
+        assert!(summary.lines[1].contains("office"));
+        assert_eq!(summary.lines[2], "Устройств 1 · Папок 0");
     }
 }
