@@ -21,6 +21,7 @@ pub fn run() -> Result<()> {
     let cache = bin.join(".nice-sync-update");
     let _lock = lock_directory(&cache)?;
     let staging = tempfile::tempdir_in(bin).context("creating update staging directory")?;
+    refresh_package(&cache, staging.path()).context("refreshing the Nice Sync build cache")?;
     let cargo_name = format!("cargo{}", env::consts::EXE_SUFFIX);
     let cargo = env::home_dir()
         .map(|home| home.join(".cargo/bin").join(&cargo_name))
@@ -142,4 +143,43 @@ fn replace(
 #[cfg(not(any(target_os = "linux", windows)))]
 pub fn run() -> Result<()> {
     anyhow::bail!("automatic updates are available on Windows and Linux");
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn refresh_package(cache: &std::path::Path, staging: &std::path::Path) -> Result<()> {
+    use std::{fs, io::ErrorKind};
+    // Different Git checkouts with the same package version can share stale
+    // fingerprints. Invalidate only our package, keeping compiled dependencies.
+    let entries = match fs::read_dir(cache.join("target/release/.fingerprint")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_string_lossy()
+            .strip_prefix("nice-sync-")
+            .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            && entry.file_type()?.is_dir()
+        {
+            fs::rename(entry.path(), staging.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn refresh_only_the_application() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let stage = tempfile::tempdir_in(cache.path())?;
+    refresh_package(cache.path(), stage.path())?;
+    let dir = cache.path().join("target/release/.fingerprint");
+    std::fs::create_dir_all(dir.join("nice-sync-12ab"))?;
+    std::fs::create_dir_all(dir.join("nice-sync-other-12ab"))?;
+    refresh_package(cache.path(), stage.path())?;
+    assert!(stage.path().join("nice-sync-12ab").is_dir());
+    assert!(dir.join("nice-sync-other-12ab").is_dir());
+    Ok(())
 }
