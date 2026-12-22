@@ -41,9 +41,12 @@ pub fn run() -> Result<()> {
     let status = command.status().context("starting Cargo")?;
     ensure!(status.success(), "Cargo update failed ({status})");
     let built = staging.path().join("bin").join(executable_name);
+    #[cfg(windows)]
+    let built = detached_image(&built, staging.path())?;
     fs::OpenOptions::new()
         .write(true)
-        .open(&built)?
+        .open(&built)
+        .context("opening the staged executable for flushing")?
         .sync_all()
         .context("flushing the staged executable")?;
     replace(&built, &executable, &cache)
@@ -51,6 +54,40 @@ pub fn run() -> Result<()> {
     #[cfg(windows)]
     println!("Restart running Nice Sync processes when ready to use the new build.");
     println!("Updated {}", executable.display());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn detached_image(
+    built: &std::path::Path,
+    staging: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    use anyhow::Context;
+    // Cargo may hard-link a cached build to the currently running image.
+    // Only open our private copy for writing, even when reinstalling the same build.
+    let image = staging.join("install.exe");
+    std::fs::copy(built, &image).context("copying the Cargo build out of the cache")?;
+    Ok(image)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn reinstall_running_cached_build() -> Result<()> {
+    use std::{env, fs};
+    let running = env::current_exe()?;
+    let root = tempfile::tempdir_in(running.parent().unwrap())?;
+    let installed = root.path().join("nice-sync.exe");
+    let built = root.path().join("cached.exe");
+    fs::hard_link(&running, &installed)?;
+    fs::hard_link(&installed, &built)?;
+    let open = |path: &std::path::Path| fs::OpenOptions::new().write(true).open(path);
+    assert_eq!(open(&built).unwrap_err().raw_os_error(), Some(32));
+    let image = detached_image(&built, root.path())?;
+    open(&image)?.sync_all()?;
+    let cache = tempfile::tempdir_in(root.path())?;
+    replace(&image, &installed, cache.path())?;
+    open(&installed)?.sync_all()?;
+    assert_eq!(fs::metadata(installed)?.len(), fs::metadata(running)?.len());
     Ok(())
 }
 
