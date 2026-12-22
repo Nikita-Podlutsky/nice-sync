@@ -38,7 +38,7 @@ const FOCUS: Color = Color::Rgb {
     g: 55,
     b: 72,
 };
-const BLUE: Color = Color::Rgb {
+pub(super) const BLUE: Color = Color::Rgb {
     r: 109,
     g: 209,
     b: 233,
@@ -202,6 +202,14 @@ fn tick() -> Result<Option<Event>> {
     Ok(None)
 }
 
+struct MenuMouse;
+
+impl Drop for MenuMouse {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), event::DisableMouseCapture);
+    }
+}
+
 pub(super) fn menu(
     header: &str,
     actions: &[&str],
@@ -210,35 +218,115 @@ pub(super) fn menu(
     reduced: bool,
 ) -> Result<Option<usize>> {
     let _screen = Screen::enter()?;
+    let _mouse = MenuMouse;
+    execute!(io::stdout(), event::EnableMouseCapture)?;
+    let context = header.lines().nth(1).unwrap_or_default();
+    let welcome = context == "Подключение";
+    let summary = if context.starts_with("Равноправная сеть") {
+        super::mesh_summary(state)
+    } else {
+        Vec::new()
+    };
     let mut shown = Canvas::default();
     let mut pulse = 0;
     let mut folder = String::new();
     let mut search: Option<String> = None;
     loop {
         let mut frame = Frame::new()?;
-        let wide = frame.width >= 80;
-        frame.line(2, 0, frame.width, BLUE, "Nice Sync  /  Обзор")?;
-        if let Some(context) = header.lines().nth(1) {
-            frame.line(2, 1, frame.width, MUTED, context)?;
+        let wide = !welcome && frame.width >= 80;
+        let compact = frame.height < 12;
+        let left = if welcome {
+            frame.width.saturating_sub(46) / 2
+        } else {
+            2
+        };
+        let top = if welcome {
+            frame.height.saturating_sub(13) / 2
+        } else {
+            1
+        };
+        let width = if wide {
+            38
+        } else {
+            frame
+                .width
+                .saturating_sub(left + 2)
+                .min(if welcome { 46 } else { u16::MAX })
+        };
+        let start = if compact {
+            1
+        } else if welcome {
+            top + 5
+        } else if wide {
+            5
+        } else {
+            7
+        };
+        if !compact {
+            frame.line(left, top, width, BLUE, "↗↙  Nice Sync")?;
+            if welcome {
+                frame.line(
+                    left,
+                    top + 2,
+                    width,
+                    TEXT,
+                    "Объедините свои устройства в одну сеть",
+                )?;
+                frame.line(
+                    left,
+                    top + 3,
+                    width,
+                    MUTED,
+                    "Начните здесь или введите код приглашения.",
+                )?;
+            } else {
+                frame.line(
+                    left,
+                    top + 1,
+                    width,
+                    MUTED,
+                    context.split("  ·  ").next().unwrap_or(context),
+                )?;
+                if wide {
+                    frame.line(left, 4, width, MUTED, "ДЕЙСТВИЯ")?;
+                }
+            }
         }
-        let status = background::snapshot(state)?;
+        let status = if welcome {
+            background::Progress::default()
+        } else {
+            background::snapshot(state)?
+        };
         if !status.folders.contains_key(&folder)
             && let Some(first) = status.folders.keys().next()
         {
             folder.clone_from(first);
         }
-        frame.transfer(
-            if wide { 37 } else { 2 },
-            if wide { 3 } else { 2 },
-            &status,
-            &folder,
-            pulse,
-            reduced,
-            wide,
-        )?;
-        if wide {
-            for y in 3..frame.height.saturating_sub(1) {
-                frame.line(34, y, 1, FOCUS, "│")?;
+        if !welcome && !compact {
+            if wide {
+                for (i, line) in summary.iter().take(3).enumerate() {
+                    frame.line(
+                        45,
+                        1 + i as u16,
+                        frame.width,
+                        if i == 0 { TEXT } else { MUTED },
+                        line,
+                    )?;
+                }
+            }
+            frame.transfer(
+                if wide { 45 } else { left },
+                if wide { 5 } else { 3 },
+                &status,
+                &folder,
+                pulse,
+                reduced,
+                wide,
+            )?;
+            if wide {
+                for y in 1..frame.height.saturating_sub(2) {
+                    frame.line(42, y, 1, FOCUS, "│")?;
+                }
             }
         }
         let filtered: Vec<usize> = actions
@@ -251,22 +339,34 @@ pub(super) fn menu(
                     .then_some(index)
             })
             .collect();
-        let start = if wide { 4 } else { 6 };
-        let visible = frame.height.saturating_sub(start + 1).max(1) as usize;
+        let available = frame.height.saturating_sub(start + 2);
+        let stride = if !compact && usize::from(available) >= actions.len() * 2 {
+            2
+        } else {
+            1
+        };
+        let visible = (available / stride).max(1) as usize;
         let active = filtered
             .iter()
             .position(|index| index == cursor)
             .unwrap_or_default();
         let first = active.saturating_sub(visible - 1);
+        if filtered.is_empty() {
+            frame.line(left, start, width, MUTED, "Нет совпадений")?;
+        }
         for (row, &index) in filtered.iter().skip(first).take(visible).enumerate() {
             let chosen = filtered.get(active) == Some(&index);
-            frame.background = if chosen { FOCUS } else { DARK };
+            frame.background = if chosen { BLUE } else { DARK };
             let marker = if chosen { "›" } else { " " };
+            let y = start + row as u16 * stride;
+            if chosen {
+                frame.line(left, y, width, DARK, &" ".repeat(width as usize))?;
+            }
             frame.line(
-                2,
-                start + row as u16,
-                if wide { 31 } else { frame.width },
-                if chosen { TEXT } else { MUTED },
+                left,
+                y,
+                width,
+                if chosen { DARK } else { TEXT },
                 &format!("{marker} {}", actions[index]),
             )?;
         }
@@ -274,11 +374,49 @@ pub(super) fn menu(
         if let Some(query) = &search {
             frame.footer(&format!("/ {query}   Esc очистить"))?;
         } else {
-            frame.footer("↑↓ Действие   Enter Открыть   Tab Папка   / Поиск   Esc Выход")?;
+            frame.footer(if welcome || status.folders.is_empty() {
+                "↑↓ Выбор   Enter Открыть   / Поиск   Esc Выход"
+            } else {
+                "↑↓ Выбор   Enter Открыть   Tab Папка   / Поиск   Esc Выход"
+            })?;
         }
         frame.render(&mut shown)?;
         pulse = (pulse + 1) % 4;
-        if let Some(Event::Key(key)) = tick()?
+        // Mouse tracking may generate hundreds of motion events per second.
+        // Do not reload the on-disk transfer snapshot for each of them.
+        let input = loop {
+            let input = tick()?;
+            if !matches!(&input, Some(Event::Mouse(mouse)) if mouse.kind == event::MouseEventKind::Moved)
+            {
+                break input;
+            }
+        };
+        if let Some(Event::Mouse(mouse)) = input {
+            use event::{MouseButton, MouseEventKind};
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                    if (left..left + width).contains(&mouse.column)
+                        && mouse.row >= start
+                        && (mouse.row - start).is_multiple_of(stride) =>
+                {
+                    let row = usize::from((mouse.row - start) / stride);
+                    if row < visible
+                        && let Some(&index) = filtered.get(first + row)
+                    {
+                        *cursor = index;
+                        return Ok(Some(index));
+                    }
+                }
+                MouseEventKind::ScrollDown if !filtered.is_empty() => {
+                    *cursor = filtered[(active + 1).min(filtered.len() - 1)]
+                }
+                MouseEventKind::ScrollUp if !filtered.is_empty() => {
+                    *cursor = filtered[active.saturating_sub(1)]
+                }
+                _ => {}
+            }
+        }
+        if let Some(Event::Key(key)) = input
             && key.kind != KeyEventKind::Release
         {
             match key.code {
@@ -364,7 +502,13 @@ impl Frame {
         let last = status
             .last_success_unix
             .map(|time| format!("Успешный обмен {} с назад", now.saturating_sub(time)))
-            .unwrap_or_else(|| "Успешного обмена ещё не было".into());
+            .unwrap_or_else(|| {
+                if status.phase == "mesh" {
+                    "Фоновый процесс запущен".into()
+                } else {
+                    "Нет данных о последнем обмене".into()
+                }
+            });
         let retry = status
             .retry_unix
             .filter(|_| status.phase == "waiting")

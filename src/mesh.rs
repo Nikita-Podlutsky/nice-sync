@@ -784,6 +784,16 @@ pub struct MeshMessage {
     pub text: String,
 }
 
+impl MeshStatus {
+    /// Only a single policy head can describe the active set of shares.
+    pub fn configured_folders(&self) -> impl Iterator<Item = &str> {
+        self.configs
+            .values()
+            .filter(|_| !self.conflict)
+            .flat_map(|policy| policy.keys().map(String::as_str))
+    }
+}
+
 pub fn snapshot(state: &Path) -> Result<MeshStatus> {
     let mesh = Mesh::open(state)?;
     let history = mesh.load()?;

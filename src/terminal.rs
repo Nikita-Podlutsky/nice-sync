@@ -3,10 +3,10 @@ mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::{
-    cursor::MoveTo,
+    cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute, queue,
-    style::{Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
+    style::{Print, ResetColor, SetBackgroundColor, SetForegroundColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use nice_sync::{
@@ -434,10 +434,7 @@ fn mesh_menu(
                     crate::show_invitation(&code, true)?;
                     pause()?;
                 }
-                3 => {
-                    show_mesh_status(state)?;
-                    pause()?;
-                }
+                3 => show_mesh_status(state)?,
                 4 => {
                     mesh::message(state, prompt("Сообщение для участников")?)?;
                 }
@@ -449,16 +446,7 @@ fn mesh_menu(
                     run_child(process.arg("update"), "обновление")?;
                     pause()?;
                 }
-                8 => {
-                    mesh::revoke(state, &prompt("Имя устройства для отзыва")?)?;
-                    pause()?;
-                }
-                9 => {
-                    show_mesh_status(state)?;
-                    let first = prompt("Первое устройство")?;
-                    let second = prompt("Второе устройство")?;
-                    mesh::pause_pair(state, &first, &second)?;
-                }
+                8 | 9 => manage_members(state, action == 9)?,
                 _ => {}
             }
             Ok(())
@@ -484,30 +472,118 @@ pub fn edit_mesh_policy(state: &Path, reduced: bool) -> Result<()> {
     })
 }
 
+fn mesh_summary(state: &Path) -> Vec<String> {
+    let Ok(status) = mesh::snapshot(state) else {
+        return vec!["Нет данных сети".into()];
+    };
+    let local = status
+        .members
+        .iter()
+        .find(|(_, member)| member.key == status.device)
+        .map_or("—", |(name, _)| name.as_str());
+    vec![
+        format!("Сеть   {}", status.network),
+        format!("Здесь  {local}"),
+        if status.conflict {
+            "Конфликт конфигурации".into()
+        } else {
+            format!(
+                "Устройств {} · Папок {}",
+                status.members.len(),
+                status.configured_folders().count()
+            )
+        },
+    ]
+}
+
 fn show_mesh_status(state: &Path) -> Result<()> {
     let status = mesh::snapshot(state)?;
-    println!("Сеть {}", status.network.escape_debug());
+    let mut rows = vec![];
+    if status.conflict {
+        rows.push("Конфликт конфига · объедините редакции из mesh status".into());
+    }
     for (name, member) in &status.members {
         let local = if member.key == status.device {
             " · это устройство"
         } else {
             ""
         };
-        println!("  {name}{local}");
+        rows.push(format!("Устройство   {name}{local}"));
     }
-    if status.conflict {
-        println!("Конфликт конфига. Перечислите все редакции через mesh status и объедините их.");
+    for name in status.configured_folders() {
+        rows.push(format!("Папка        {name}"));
     }
-    if !status.messages.is_empty() {
-        println!("Сообщения сети");
-        for message in &status.messages {
-            let author = status
-                .members
-                .iter()
-                .find(|(_, member)| member.key == message.author)
-                .map_or("Бывший участник", |(name, _)| name);
-            println!("  {author} · {}", message.text.escape_debug());
+    for message in &status.messages {
+        let author = status
+            .members
+            .iter()
+            .find(|(_, member)| member.key == message.author)
+            .map_or("Бывший участник", |(name, _)| name);
+        rows.push(format!("{author}   ·   {}", message.text));
+    }
+    rows.push("Назад".into());
+    let mut cursor = 0;
+    let labels: Vec<_> = rows.iter().map(String::as_str).collect();
+    while let Some(i) = choose(
+        &format!("{}  /  Обзор сети", status.network),
+        &labels,
+        &mut cursor,
+    )? {
+        if i + 1 == rows.len() {
+            break;
         }
+        let lines = wrap_text(&rows[i], dialog_width()?);
+        choose(
+            "Подробнее",
+            &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            &mut 0,
+        )?;
+    }
+    Ok(())
+}
+
+fn manage_members(state: &Path, pair: bool) -> Result<()> {
+    let status = mesh::snapshot(state)?;
+    let mut names: Vec<_> = status
+        .members
+        .iter()
+        .filter(|(_, m)| pair || m.key != status.device)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    ensure!(
+        names.len() > usize::from(pair),
+        "Недостаточно других устройств в сети"
+    );
+    let title = if pair {
+        "Первое устройство"
+    } else {
+        "Отозвать доступ"
+    };
+    let Some(i) = choose(title, &names, &mut 0)? else {
+        return Ok(());
+    };
+    let first = names.remove(i);
+    if pair {
+        let Some(j) = choose(&format!("{first}  /  Второе устройство"), &names, &mut 0)?
+        else {
+            return Ok(());
+        };
+        let second = names[j];
+        if choose(
+            &format!("{first} ↔ {second}\nОстановить обмен во всех папках?"),
+            &["Отмена", "Остановить обмен"],
+            &mut 0,
+        )? == Some(1)
+        {
+            mesh::pause_pair(state, first, second)?;
+        }
+    } else if choose(
+        &format!("Отозвать доступ у {first}?"),
+        &["Отмена", "Отозвать доступ"],
+        &mut 0,
+    )? == Some(1)
+    {
+        mesh::revoke(state, first)?;
     }
     Ok(())
 }
@@ -522,12 +598,8 @@ fn edit_mesh_settings(state: &Path, settings: &mut Settings, file: &Path) -> Res
         let listen = format!("Локальный адрес  {address}");
         let seconds = format!("Интервал  {} с", settings.interval);
         let animation = format!(
-            "Меньше анимации  {}",
-            if settings.reduce_motion {
-                "да"
-            } else {
-                "нет"
-            }
+            "{}  Меньше анимации",
+            if settings.reduce_motion { "[x]" } else { "[ ]" }
         );
         match choose(
             &format!("Сетевые настройки  ·  {}", state.display()),
@@ -715,83 +787,159 @@ impl Drop for Screen {
         let _ = execute!(
             io::stdout(),
             ResetColor,
-            SetAttribute(Attribute::Reset),
+            Show,
+            event::DisableMouseCapture,
             LeaveAlternateScreen
         );
     }
 }
 
+fn dialog_width() -> Result<usize> {
+    Ok(usize::from(
+        terminal::size()?.0.saturating_sub(10).clamp(1, 68),
+    ))
+}
+
+fn wrap_text(text: &str, limit: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let mut lines = vec![];
+    let mut line = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        let n = ch.width().unwrap_or(0);
+        if ch == '\n' || width + n > limit {
+            lines.push(std::mem::take(&mut line));
+            width = 0;
+        }
+        if !ch.is_control() && n <= limit {
+            line.push(ch);
+            width += n;
+        }
+    }
+    lines.push(line);
+    lines
+}
+
 fn choose(header: &str, rows: &[&str], selected: &mut usize) -> Result<Option<usize>> {
+    use event::{MouseButton, MouseEventKind};
+    use workspace::{BLUE, DARK, TEXT};
     terminal::enable_raw_mode()?;
     let _screen = Screen;
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen)?;
+    execute!(out, EnterAlternateScreen, Hide, event::EnableMouseCapture)?;
     loop {
-        let (width, height) = terminal::size()?;
-        let height = usize::from(height);
-        let width = usize::from(width.saturating_sub(1));
-        let heading: Vec<_> = header.lines().collect();
-        let start = heading.len() + 1;
-        let visible = height.saturating_sub(start + 1).max(1);
-        let first = selected.saturating_sub(visible - 1);
-        queue!(
-            out,
-            SetBackgroundColor(workspace::DARK),
-            SetForegroundColor(workspace::TEXT),
-            Clear(ClearType::All)
-        )?;
-        for (line, text) in heading.iter().enumerate().take(height) {
+        let (w, h) = terminal::size()?;
+        let width = w.saturating_sub(2).clamp(1, 72);
+        let x = w.saturating_sub(width) / 2;
+        let heading = wrap_text(header, width.into());
+        let shown = heading.len().min(h.saturating_sub(3) as usize);
+        let visible = rows
+            .len()
+            .min((h as usize).saturating_sub(shown + 4).max(1));
+        let top = (h as usize).saturating_sub(shown + visible + 3) / 2;
+        let start = (top + shown + 1).min(h.saturating_sub(1) as usize);
+        let first = selected
+            .saturating_sub(visible / 2)
+            .min(rows.len() - visible);
+        let paint = |out: &mut io::Stdout, y: usize, label: &str, fg, bg| -> Result<()> {
+            let line = &wrap_text(label, width.into())[0];
+            let padding = usize::from(width)
+                .saturating_sub(unicode_width::UnicodeWidthStr::width(line.as_str()));
             queue!(
                 out,
-                MoveTo(0, line as u16),
-                Print(
-                    text.chars()
-                        .filter(|c| !c.is_control())
-                        .take(width)
-                        .collect::<String>()
-                )
+                MoveTo(x, y as u16),
+                SetBackgroundColor(bg),
+                SetForegroundColor(fg),
+                Print(line),
+                Print(" ".repeat(padding))
             )?;
+            Ok(())
+        };
+        queue!(out, SetBackgroundColor(DARK), Clear(ClearType::All))?;
+        for (i, line) in heading.iter().take(shown).enumerate() {
+            paint(&mut out, top + i, line, BLUE, DARK)?;
         }
-        for (line, row) in rows.iter().skip(first).take(visible).enumerate() {
-            let y = start.saturating_add(line).min(height.saturating_sub(1));
-            let active = first + line == *selected;
-            let text = format!("{} {row}", if active { "›" } else { " " });
-            queue!(out, MoveTo(0, y as u16))?;
-            if active {
-                queue!(out, SetAttribute(Attribute::Reverse))?;
+        for (i, label) in rows.iter().skip(first).take(visible).enumerate() {
+            if i + first == *selected {
+                paint(&mut out, start + i, &format!(" › {label}"), DARK, BLUE)?;
+            } else {
+                paint(&mut out, start + i, &format!("   {label}"), TEXT, DARK)?;
             }
-            queue!(
-                out,
-                Print(
-                    text.chars()
-                        .filter(|c| !c.is_control())
-                        .take(width)
-                        .collect::<String>()
-                ),
-                SetAttribute(Attribute::Reset)
-            )?;
         }
-        if height > start + 1 {
-            let keys: String = "↑ ↓  Выбор    Enter  Открыть    Esc  Назад"
-                .chars()
-                .take(width)
-                .collect();
-            queue!(out, MoveTo(0, (height - 1) as u16), Print(keys))?;
+        if start + visible + 1 < h as usize {
+            let hint = if rows[*selected].starts_with('[') {
+                "Пробел  Переключить"
+            } else {
+                "Enter  Выбрать"
+            };
+            paint(
+                &mut out,
+                start + visible + 1,
+                &format!(
+                    "↑↓  {hint}    Esc  Назад    {}/{}",
+                    *selected + 1,
+                    rows.len()
+                ),
+                BLUE,
+                DARK,
+            )?;
         }
         out.flush()?;
-        if let Event::Key(key) = event::read()?
-            && key.kind != KeyEventKind::Release
-        {
-            match key.code {
-                KeyCode::Up => *selected = selected.checked_sub(1).unwrap_or(rows.len() - 1),
-                KeyCode::Down => *selected = (*selected + 1) % rows.len(),
-                KeyCode::Enter => return Ok(Some(*selected)),
-                KeyCode::Esc => return Ok(None),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(None);
+        let code = loop {
+            match event::read()? {
+                Event::Resize(..) => break KeyCode::Null,
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        return Ok(None);
+                    }
+                    break key.code;
                 }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => break KeyCode::Up,
+                    MouseEventKind::ScrollDown => break KeyCode::Down,
+                    MouseEventKind::Down(MouseButton::Left)
+                        if (x..x + width).contains(&mouse.column)
+                            && (start..start + visible).contains(&(mouse.row as usize)) =>
+                    {
+                        *selected = first + mouse.row as usize - start;
+                        break KeyCode::Enter;
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
+        };
+        match code {
+            KeyCode::Up => *selected = selected.checked_sub(1).unwrap_or(rows.len() - 1),
+            KeyCode::Down => *selected = (*selected + 1) % rows.len(),
+            KeyCode::PageUp => *selected = selected.saturating_sub(visible),
+            KeyCode::PageDown => *selected = (*selected + visible).min(rows.len() - 1),
+            KeyCode::Home => *selected = 0,
+            KeyCode::End => *selected = rows.len() - 1,
+            KeyCode::Enter => return Ok(Some(*selected)),
+            KeyCode::Char(' ') if rows[*selected].starts_with('[') => return Ok(Some(*selected)),
+            KeyCode::Esc => return Ok(None),
+            _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+    #[test]
+    fn wraps_by_display_cells_and_removes_terminal_controls() {
+        assert_eq!(wrap_text("АБ界\x1b!\nя", 4), ["АБ界", "!", "я"]);
+    }
+    #[test]
+    fn menu_reads_real_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        mesh::init(dir.path(), "home".into(), "office".into(), None).unwrap();
+        let summary = mesh_summary(dir.path());
+        assert!(summary[0].contains("home"));
+        assert!(summary[1].contains("office"));
+        assert_eq!(summary[2], "Устройств 1 · Папок 0");
     }
 }
