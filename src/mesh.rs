@@ -1,6 +1,9 @@
 mod enrollment;
 mod files;
-pub use files::browse_catalog;
+mod live;
+mod pair;
+pub use live::{Listing, conversation, last_seen, remote_list, send_message};
+pub use pair::{Receiver, pair_send};
 mod policy_file;
 
 pub use enrollment::{init, invite, join};
@@ -317,7 +320,15 @@ impl Mesh {
         let _lock = self.ledger_lock()?;
         let mut history = self.load()?;
         let event = event(&history)?;
-        self.append(&mut history, event, SecretKey::generate().to_bytes())
+        let mut nonce = SecretKey::generate().to_bytes();
+        if matches!(event, Event::Message(_)) {
+            // Preserve the signed event format understood by older peers.
+            // A tagged timestamp orders the chat only, never policy revisions.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            nonce[..4].copy_from_slice(b"MSG1");
+            nonce[4..12].copy_from_slice(&(now.as_nanos() as u64).to_be_bytes());
+        }
+        self.append(&mut history, event, nonce)
     }
 
     fn append(&self, history: &mut History, event: Event, nonce: [u8; 32]) -> Result<String> {
@@ -786,27 +797,19 @@ pub struct MeshMessage {
 }
 
 impl MeshStatus {
-    pub fn incoming(&self) -> Vec<(&str, &str, &Path)> {
-        let mut result = Vec::new();
-        if self.conflict {
-            return result;
-        }
-        for policy in self.configs.values() {
-            for (name, folder) in policy {
-                for link in &folder.exchange {
-                    if self
-                        .members
-                        .get(&link.to)
-                        .is_some_and(|m| m.key == self.device)
-                        && self.members.contains_key(&link.from)
-                        && let Some(root) = folder.paths.get(&link.from)
-                    {
-                        result.push((link.from.as_str(), name.as_str(), root.as_path()));
-                    }
-                }
-            }
-        }
-        result
+    pub fn routes(&self) -> Vec<String> {
+        self.configs
+            .values()
+            .filter(|_| !self.conflict)
+            .flat_map(|policy| {
+                policy.iter().flat_map(|(name, folder)| {
+                    folder
+                        .exchange
+                        .iter()
+                        .map(move |link| format!("{name}    {}  →  {}", link.from, link.to))
+                })
+            })
+            .collect()
     }
     /// Only a single policy head can describe the active set of shares.
     pub fn configured_folders(&self) -> impl Iterator<Item = &str> {
@@ -845,6 +848,14 @@ pub fn snapshot(state: &Path) -> Result<MeshStatus> {
             _ => {}
         }
     }
+    messages.sort_by_key(|message| {
+        let nonce = history[&message.id].content.nonce;
+        if nonce.starts_with(b"MSG1") {
+            nonce
+        } else {
+            [0; 32]
+        }
+    });
     Ok(MeshStatus {
         network: mesh.setup.network.clone(),
         device: mesh.key.public(),
@@ -916,9 +927,13 @@ pub async fn run_until(
     let mut outgoing = tokio::task::JoinSet::new();
     let mut active = BTreeSet::new();
     let mut refresh = tokio::time::interval(interval);
+    let mut requests = tokio::time::interval(Duration::from_millis(150));
     let mut policy_error = None;
     loop {
         tokio::select! {
+            _ = requests.tick() => {
+                if let Err(e)=live::dispatch(&mesh,&endpoint){eprintln!("Просмотр: {e:#}");}
+            }
             _ = &mut stop => break,
             Some(address) = addresses.next() => {
                 if address != advertised {
@@ -999,6 +1014,10 @@ async fn exchange_peer(
     })
     .await
     .context("peer exchange timed out")??;
+    live::seen(mesh, connection.remote_id());
+    if let Err(e) = live::deliver(mesh, &connection).await {
+        eprintln!("Личный чат: {e:#}");
+    }
     let result = files::pull(mesh, &connection).await;
     connection.close(0u32.into(), b"exchange complete");
     result

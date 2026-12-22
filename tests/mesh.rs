@@ -51,6 +51,37 @@ fn status(root: &Path, node: &str) -> Result<Value> {
 }
 
 #[test]
+fn new_device_displays_a_pairing_code() -> Result<()> {
+    use nice_sync::mesh;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let address = socket.local_addr()?.to_string();
+    drop(socket);
+    run(root, "one", &["init", "desk", "one", "--direct", &address])?;
+    let _one = Node(
+        cli(root, "one")
+            .args(["run", "--every", "1"])
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    until(|| Ok(root.join("one/mesh/listener.json").exists()))?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let receiver = mesh::Receiver::open(std::net::Ipv4Addr::LOCALHOST).await?;
+        let code = receiver.code();
+        let a = root.join("one");
+        let b = root.join("two");
+        let (name, ()) = tokio::try_join!(
+            receiver.receive(&b),
+            mesh::pair_send(&a, "two".into(), &code)
+        )?;
+        assert_eq!(name, "two");
+        assert_eq!(mesh::snapshot(&b)?.members.len(), 2);
+        Ok::<_, anyhow::Error>(())
+    })
+}
+
+#[test]
 fn an_open_editor_keeps_its_base_while_saving_to_the_shared_ledger() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
@@ -201,10 +232,45 @@ fn peers_exchange_files_messages_and_config_after_first_participant_leaves() -> 
     );
     assert!(!root.join("beta-out/no-return.txt").exists());
     assert!(!root.join("gamma-in/excluded.tmp").exists());
-    let (_, entries) = nice_sync::mesh::browse_catalog(&root.join("gamma"), "beta", "left")?;
-    assert_eq!(entries["notes.txt"], 9);
-    assert!(!entries.contains_key("excluded.tmp"));
-    assert!(nice_sync::mesh::browse_catalog(&root.join("beta"), "gamma", "left").is_err());
+    {
+        use nice_sync::mesh;
+        let a = root.join("beta");
+        let b = root.join("gamma");
+        let ka = mesh::snapshot(&a)?.device;
+        let kb = mesh::snapshot(&b)?.device;
+        assert!(mesh::last_seen(&a, kb).is_some());
+        mesh::send_message(&a, Some(kb), "private test".to_string())?;
+        until(|| {
+            Ok(mesh::conversation(&b, ka)?.len() == 1 && !mesh::conversation(&a, kb)?[0].pending)
+        })?;
+        assert_eq!(mesh::conversation(&b, ka)?[0].text, "private test");
+        assert!(!fs::read_to_string(b.join("mesh/history.json"))?.contains("private test"));
+        let extra = root.join("not-synced");
+        fs::create_dir(&extra)?;
+        let parts: Vec<String> = std::path::absolute(&extra)?
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Prefix(p) => {
+                    Some(format!("{}\\", p.as_os_str().to_string_lossy()))
+                }
+                std::path::Component::Normal(p) => Some(p.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            mesh::remote_list(&b, "beta", parts.clone())?
+                .children
+                .is_empty()
+        );
+        fs::write(extra.join("fresh.txt"), "live")?;
+        assert_eq!(
+            mesh::remote_list(&b, "beta", parts.clone())?.children[0].name,
+            "fresh.txt"
+        );
+        let mut bad = parts;
+        bad.push("..".into());
+        assert!(mesh::remote_list(&b, "beta", bad).is_err());
+    }
     fs::write(root.join("beta-out/notes.txt"), "second version")?;
     until(|| {
         Ok(fs::read_to_string(root.join("gamma-in/notes.txt"))

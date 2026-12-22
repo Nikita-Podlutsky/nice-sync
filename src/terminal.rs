@@ -1,5 +1,4 @@
 mod editor;
-mod explorer;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -201,7 +200,12 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>, legacy: bool) -> Resul
         return mesh_menu(&state, command, &settings_file, &mut settings);
     }
     if !legacy {
-        let actions = ["Создать сеть", "Войти по приглашению", "Выход"];
+        let actions = [
+            "Создать сеть",
+            "Войти по приглашению",
+            "Показать код подключения",
+            "Выход",
+        ];
         let mut cursor = 0;
         loop {
             let Some(action) = workspace::menu(
@@ -228,6 +232,7 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>, legacy: bool) -> Resul
                     }
                     run_child(&mut process, "подключение")
                 })(),
+                2 => workspace::pair_receive(&state),
                 _ => return Ok(()),
             };
             if let Err(error) = result {
@@ -390,69 +395,14 @@ fn mesh_menu(
     settings_file: &Path,
     settings: &mut Settings,
 ) -> Result<()> {
-    let mut cursor = 0;
-    let actions = [
-        "Обзор",
-        "Устройства",
-        "Файлы",
-        "Конфигурация",
-        "Настройки",
-        "Сообщения",
-        "Обновление",
-        "Выход",
-    ];
+    use workspace::Action;
+    let mut page = workspace::Page::default();
     loop {
-        let header = format!("Nice Sync\nРавноправная сеть  ·  {}", state.display());
-        let Some(action) = workspace::menu(
-            &header,
-            &actions,
-            &mut cursor,
-            state,
-            settings.reduce_motion,
-        )?
-        else {
-            return Ok(());
-        };
+        let action = workspace::desk(state, settings, &mut page)?;
         let result = (|| -> Result<()> {
             let mut process = command();
-            let (title, items): (&str, &[(&str, usize)]) = match action {
-                0 => (
-                    "Обзор",
-                    &[
-                        ("Запустить фоновый обмен", 0),
-                        ("Остановить фоновый обмен", 1),
-                        ("Состояние сети", 3),
-                        ("Остановить обмен файлами пары", 9),
-                    ],
-                ),
-                1 => (
-                    "Устройства",
-                    &[
-                        ("Участники сети", 3),
-                        ("Пригласить устройство (QR)", 2),
-                        ("Отозвать доступ", 8),
-                    ],
-                ),
-                2 => return explorer::browse(state),
-                3 => (
-                    "Конфигурация",
-                    &[("Редактировать общий конфиг", 5), ("Входящие связи", 11)],
-                ),
-                4 => return edit_mesh_settings(state, settings, settings_file),
-                5 => ("Сообщения", &[("Читать сообщения", 12), ("Написать", 4)]),
-                6 => (
-                    "Обновление из GitHub",
-                    &[("Установить последнюю версию", 7)],
-                ),
-                _ => return Ok(()),
-            };
-            let labels = items.iter().map(|item| item.0).collect::<Vec<_>>();
-            let Some(i) = choose(title, &labels, &mut 0)? else {
-                return Ok(());
-            };
-            let action = items[i].1;
             match action {
-                0 => {
+                Action::Start => {
                     process
                         .arg("start")
                         .arg("--every")
@@ -462,31 +412,53 @@ fn mesh_menu(
                     }
                     run_child(&mut process, "запуск")?;
                 }
-                1 => crate::background::stop(state)?,
-                2 => {
+                Action::Stop => crate::background::stop(state)?,
+                Action::Invite => {
                     let code = mesh::invite(state, prompt("Имя нового устройства")?)?;
                     crate::show_invitation(&code, true)?;
                     pause()?;
                 }
-                3 | 12 => show_mesh_status(state, action == 12)?,
-                11 => explorer::browse(state)?,
-                4 => {
-                    mesh::message(state, prompt("Сообщение для участников")?)?;
+                Action::Pair => {
+                    let name = prompt("Имя нового устройства")?;
+                    let code = prompt("Код с экрана нового устройства")?;
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(mesh::pair_send(state, name, &code))
+                    })?;
                 }
-                5 => {
+                Action::Edit => {
                     edit_mesh_policy(state, settings.reduce_motion)?;
                 }
 
-                7 => {
+                Action::Update => {
                     run_child(process.arg("update"), "обновление")?;
                     pause()?;
                 }
-                8 | 9 => manage_members(state, action == 9)?,
-                _ => {}
+                Action::Pause => manage_members(state, true)?,
+                Action::Revoke => manage_members(state, false)?,
+                Action::Settings(i) => {
+                    let mut next = settings.clone();
+                    match i {
+                        0 => {
+                            next.interval = prompt("Интервал в секундах")?.parse()?;
+                            ensure!(next.interval > 0, "Интервал должен быть положительным")
+                        }
+                        1 => {
+                            next.listen =
+                                optional(prompt("IP:порт этого устройства, пусто для авто")?)
+                                    .map(|v| v.parse())
+                                    .transpose()?
+                        }
+                        _ => next.reduce_motion = !settings.reduce_motion,
+                    }
+                    write_json(settings_file, &next)?;
+                    *settings = next;
+                }
+                Action::Quit => {}
             }
             Ok(())
         })();
-        if action == 7 {
+        if matches!(action, Action::Quit) {
             return Ok(());
         }
         if let Err(error) = result {
@@ -505,102 +477,6 @@ pub fn edit_mesh_policy(state: &Path, reduced: bool) -> Result<()> {
         }
         Ok(())
     })
-}
-
-#[derive(Default)]
-struct Summary {
-    lines: Vec<String>,
-    counts: Option<(usize, usize)>,
-}
-fn mesh_summary(state: &Path) -> Summary {
-    let Ok(status) = mesh::snapshot(state) else {
-        return Summary {
-            lines: vec!["Нет данных сети".into()],
-            counts: None,
-        };
-    };
-    let local = status
-        .members
-        .iter()
-        .find(|(_, member)| member.key == status.device)
-        .map_or("—", |(name, _)| name.as_str());
-    Summary {
-        counts: (!status.conflict)
-            .then(|| (status.members.len(), status.configured_folders().count())),
-        lines: vec![
-            format!("Сеть   {}", status.network),
-            format!("Здесь  {local}"),
-            if status.conflict {
-                "Конфликт конфигурации".into()
-            } else {
-                format!(
-                    "Устройств {} · Папок {}",
-                    status.members.len(),
-                    status.configured_folders().count()
-                )
-            },
-        ],
-    }
-}
-
-fn show_mesh_status(state: &Path, chat: bool) -> Result<()> {
-    let status = mesh::snapshot(state)?;
-    let mut rows = vec![];
-    if status.conflict {
-        rows.push("Конфликт конфига · объедините редакции из mesh status".into());
-    }
-    for (name, member) in &status.members {
-        let local = if member.key == status.device {
-            " · это устройство"
-        } else {
-            ""
-        };
-        rows.push(format!("Устройство   {name}{local}"));
-    }
-    for name in status.configured_folders() {
-        rows.push(format!("Папка        {name}"));
-    }
-    if chat {
-        rows.clear();
-        if status.messages.is_empty() {
-            rows.push("Сообщений пока нет".into());
-        }
-        for message in &status.messages {
-            let author = status
-                .members
-                .iter()
-                .find(|(_, member)| member.key == message.author)
-                .map_or("Бывший участник", |(name, _)| name);
-            rows.push(format!("{author}   ·   {}", message.text));
-        }
-    }
-    rows.push("Назад".into());
-    let mut cursor = 0;
-    let labels: Vec<_> = rows.iter().map(String::as_str).collect();
-    while let Some(i) = choose(
-        &format!(
-            "{}  /  {}",
-            status.network,
-            if chat {
-                "Сообщения"
-            } else {
-                "Обзор сети"
-            }
-        ),
-        &labels,
-        &mut cursor,
-    )? {
-        if i + 1 == rows.len() {
-            break;
-        }
-        let lines = wrap_text(&rows[i], dialog_width()?);
-        choose(
-            "Подробнее",
-            &lines.iter().map(String::as_str).collect::<Vec<_>>(),
-            &mut 0,
-        )?;
-    }
-    Ok(())
 }
 
 fn manage_members(state: &Path, pair: bool) -> Result<()> {
@@ -647,41 +523,6 @@ fn manage_members(state: &Path, pair: bool) -> Result<()> {
         mesh::revoke(state, first)?;
     }
     Ok(())
-}
-
-fn edit_mesh_settings(state: &Path, settings: &mut Settings, file: &Path) -> Result<()> {
-    let mut cursor = 0;
-    loop {
-        let address = settings
-            .listen
-            .map(|address| address.to_string())
-            .unwrap_or_else(|| "авто".into());
-        let listen = format!("Локальный адрес  {address}");
-        let seconds = format!("Интервал  {} с", settings.interval);
-        let animation = format!(
-            "{}  Меньше анимации",
-            if settings.reduce_motion { "[x]" } else { "[ ]" }
-        );
-        match choose(
-            &format!("Сетевые настройки  ·  {}", state.display()),
-            &[&listen, &seconds, &animation, "Назад"],
-            &mut cursor,
-        )? {
-            Some(0) => {
-                settings.listen = optional(prompt("IP:порт этого устройства, пусто для авто")?)
-                    .map(|text| text.parse())
-                    .transpose()?
-            }
-            Some(1) => {
-                let seconds = prompt("Интервал в секундах")?.parse()?;
-                ensure!(seconds > 0, "интервал должен быть положительным");
-                settings.interval = seconds;
-            }
-            Some(2) => settings.reduce_motion = !settings.reduce_motion,
-            _ => return Ok(()),
-        }
-        write_json(file, settings)?;
-    }
 }
 
 fn config_file(config: &Config, state: &Path, work: &Path) -> Result<PathBuf> {
@@ -855,12 +696,6 @@ impl Drop for Screen {
     }
 }
 
-fn dialog_width() -> Result<usize> {
-    Ok(usize::from(
-        terminal::size()?.0.saturating_sub(10).clamp(1, 68),
-    ))
-}
-
 fn wrap_text(text: &str, limit: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthChar;
     let mut lines = vec![];
@@ -993,14 +828,5 @@ mod dialog_tests {
     #[test]
     fn wraps_by_display_cells_and_removes_terminal_controls() {
         assert_eq!(wrap_text("АБ界\x1b!\nя", 4), ["АБ界", "!", "я"]);
-    }
-    #[test]
-    fn menu_reads_real_profile() {
-        let dir = tempfile::tempdir().unwrap();
-        mesh::init(dir.path(), "home".into(), "office".into(), None).unwrap();
-        let summary = mesh_summary(dir.path());
-        assert!(summary.lines[0].contains("home"));
-        assert!(summary.lines[1].contains("office"));
-        assert_eq!(summary.lines[2], "Устройств 1 · Папок 0");
     }
 }
