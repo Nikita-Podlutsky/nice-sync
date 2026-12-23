@@ -62,6 +62,22 @@ cargo install --git https://github.com/Nikita-Podlutsky/nice-sync.git --branch m
 
 В локальном клоне ту же установку запускает `bash scripts/connect-linux.sh --install-only`. В дальнейшем достаточно выбрать **Обновить из GitHub** в меню или выполнить `~/.local/bin/nice-sync update`. Команда собирает `origin/main` из GitHub и заменяет установленный бинарник после успешной сборки. Действующий процесс продолжит работать до остановки. Ключи, настройки и конфиг хранятся в каталоге состояния.
 
+### Если update в версии 0.1.0 сообщает Text file busy
+
+После сообщения Cargo об установке временная сборка может указывать на уже запущенный файл. С версии 0.1.1 обновлятор устанавливает отдельную копию. Временный каталог из подсказки Cargo не нужно добавлять в PATH.
+
+Для установки в ~/.local/bin один раз обойди старый обновлятор. Эти команды рассчитаны на обычную сборку без GUI. Для сборки с GUI добавь `--features gui` к команде Cargo.
+
+```bash
+stage=$(mktemp -d "$HOME/.local/bin/.update-XXXXXXXX") &&
+cargo install --git https://github.com/Nikita-Podlutsky/nice-sync.git --branch main --locked --no-track --root "$stage" nice-sync &&
+mv -f "$stage/bin/nice-sync" "$HOME/.local/bin/nice-sync" &&
+rmdir "$stage/bin" "$stage" &&
+"$HOME/.local/bin/nice-sync" --version
+```
+
+Перезапусти открытые процессы Nice Sync, чтобы они использовали новую сборку. Дальше работает обычный `nice-sync update`.
+
 ### Терминальное меню
 
 Стрелки выбирают действие, Enter открывает его, Esc возвращает назад. Если состояние уже создано в `~/.nice-sync`, программа использует его автоматически. Для отдельного профиля передай `nice-sync --state ПУТЬ`. При первом подключении выбери **Подключиться по коду** и вставь приглашение. На Windows код выдаётся командой:
