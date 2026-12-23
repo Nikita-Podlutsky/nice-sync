@@ -305,7 +305,7 @@ pub fn run(state: Option<PathBuf>, home: Option<PathBuf>, legacy: bool) -> Resul
                 4 => edit_settings(&mut settings, &settings_file, &work)?,
                 5 => {
                     let file = config_file(&settings.config, &state, &work)?;
-                    if !editor::open(&file)? {
+                    if !editor::open(&file, &state, editor::LEGACY)? {
                         workspace::edit(&file, &state, settings.reduce_motion)?;
                     }
                 }
@@ -426,8 +426,8 @@ fn mesh_menu(
                             .block_on(mesh::pair_send(state, name, &code))
                     })?;
                 }
-                Action::Edit => {
-                    edit_mesh_policy(state, settings.reduce_motion)?;
+                Action::Edit(ref fragment) => {
+                    edit_with_path(state, settings.reduce_motion, fragment.as_deref())?;
                 }
 
                 Action::Update => {
@@ -469,9 +469,14 @@ fn mesh_menu(
 }
 
 pub fn edit_mesh_policy(state: &Path, reduced: bool) -> Result<()> {
+    edit_with_path(state, reduced, None)
+}
+
+fn edit_with_path(state: &Path, reduced: bool, fragment: Option<&str>) -> Result<()> {
     mesh::edit_draft(state, |file| {
-        if !editor::open(file)? {
-            workspace::edit_with(file, state, reduced, |source| {
+        let guide = editor::guide(state, fragment)?;
+        if !editor::open(file, state, &guide)? {
+            workspace::edit_with(file, state, reduced, &guide, fragment, |source| {
                 mesh::validate_draft(state, source)
             })?;
         }

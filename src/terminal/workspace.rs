@@ -603,15 +603,22 @@ fn mib(bytes: u64) -> f64 {
 }
 
 pub(super) fn edit(file: &Path, state: &Path, reduced: bool) -> Result<()> {
-    edit_with(file, state, reduced, |source| {
-        language::parse(source).map(drop)
-    })
+    edit_with(
+        file,
+        state,
+        reduced,
+        super::editor::LEGACY,
+        None,
+        |source| language::parse(source).map(drop),
+    )
 }
 
 pub(super) fn edit_with(
     file: &Path,
     state: &Path,
     reduced: bool,
+    guide: &str,
+    fragment: Option<&str>,
     validate: impl Fn(&str) -> Result<()>,
 ) -> Result<()> {
     let _screen = Screen::enter()?;
@@ -630,8 +637,37 @@ pub(super) fn edit_with(
     let mut message = String::new();
     let mut saved = false;
     let mut undo = Vec::new();
+    let mut full_help = false;
+    let mut offset = 0usize;
     loop {
         let mut frame = Frame::new()?;
+        if full_help {
+            let width = frame.width.saturating_sub(5).max(1);
+            let lines = super::wrap_text(guide, width as usize);
+            let visible = frame.height.saturating_sub(4).max(1) as usize;
+            offset = offset.min(lines.len().saturating_sub(visible));
+            frame.line(2, 0, width, ACCENT, "NICE SYNC   /   Справка")?;
+            for (i, line) in lines.iter().skip(offset).take(visible).enumerate() {
+                frame.line(2, 2 + i as u16, width, TEXT, line)?;
+            }
+            frame.footer("↑↓ PgUp PgDn Прокрутка   Esc Вернуться к конфигу")?;
+            frame.render(&mut shown)?;
+            if let Some(Event::Key(key)) = tick()?
+                && key.kind != KeyEventKind::Release
+            {
+                match key.code {
+                    KeyCode::Esc | KeyCode::F(1) => full_help = false,
+                    KeyCode::Up => offset = offset.saturating_sub(1),
+                    KeyCode::Down => offset += 1,
+                    KeyCode::PageUp => offset = offset.saturating_sub(visible),
+                    KeyCode::PageDown => offset += visible,
+                    KeyCode::Home => offset = 0,
+                    KeyCode::End => offset = lines.len(),
+                    _ => {}
+                }
+            }
+            continue;
+        }
         let wide = frame.width >= 100;
         let side = if wide {
             frame.width * 3 / 5
@@ -647,19 +683,25 @@ pub(super) fn edit_with(
         )?;
         let status = background::snapshot(state)?;
         let selected = status.folders.keys().next().map_or("", String::as_str);
-        frame.transfer(
-            if wide { side + 2 } else { 2 },
-            if wide { 2 } else { 1 },
-            &status,
-            selected,
-            pulse,
-            reduced,
-            wide,
-        )?;
+        if wide {
+            let width = frame.width - side - 3;
+            frame.line(side + 1, 1, width, ACCENT, "СПРАВКА   /   F1 Развернуть")?;
+            for (row, line) in
+                (3..frame.height.saturating_sub(2)).zip(super::wrap_text(guide, width as usize))
+            {
+                frame.line(side + 1, row, width, TEXT, &line)?;
+            }
+        } else {
+            frame.transfer(2, 1, &status, selected, pulse, reduced, false)?;
+        }
         let footer = if dismiss {
             "Esc отбросить изменения   Любая клавиша — продолжить"
         } else {
-            "Ctrl+S Проверить и сохранить   Ctrl+Z Отменить   Esc Назад"
+            if fragment.is_some() {
+                "F1 Справка  F2 Вставить путь  Ctrl+S Сохранить  Ctrl+Z Отмена  Esc Выход"
+            } else {
+                "F1 Справка   Ctrl+S Сохранить   Ctrl+Z Отмена   Esc Выход"
+            }
         };
         frame.footer(footer)?;
         let top = 4;
@@ -765,6 +807,15 @@ pub(super) fn edit_with(
             .position(|&ch| ch == '\n')
             .map_or(chars.len(), |pos| cursor + pos);
         match key.code {
+            KeyCode::F(1) => full_help = true,
+            KeyCode::F(2) if fragment.is_some() => {
+                let text = fragment.unwrap_or_default();
+                remember(&mut undo, &chars, cursor);
+                chars.splice(cursor..cursor, text.chars());
+                cursor += text.chars().count();
+                dirty = true;
+                message.clear();
+            }
             KeyCode::Char('s') if ctrl => {
                 let mut text: String = chars.iter().collect();
                 if original

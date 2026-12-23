@@ -3,13 +3,12 @@ use super::*;
 use nice_sync::mesh::{self, MeshStatus};
 use std::time::Instant;
 
-#[derive(Clone, Copy)]
 pub(in crate::terminal) enum Action {
     Start,
     Stop,
     Invite,
     Pair,
-    Edit,
+    Edit(Option<String>),
     Update,
     Pause,
     Revoke,
@@ -21,6 +20,7 @@ pub(in crate::terminal) enum Action {
 pub(in crate::terminal) struct Page {
     tab: usize,
     focus: usize,
+    resume: Option<Browser>,
 }
 const TABS: [&str; 8] = [
     "Обзор",
@@ -149,6 +149,38 @@ struct Browser {
     details: bool,
 }
 impl Browser {
+    fn path(&self, focus: usize, key: char) -> Result<String> {
+        let list = self
+            .view
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Сначала откройте каталог"))?;
+        let mut path = list.path.clone();
+        let drives = path == "Диски";
+        if key != 'p'
+            && let Some(row) = list.children.get(focus)
+            && (key != 'e' || row.directory)
+        {
+            if drives {
+                path = row.name.clone();
+            } else {
+                // Use the remote OS convention even when browsing from another OS.
+                let separator = if path.starts_with('/') { '/' } else { '\\' };
+                if !path.ends_with(separator) {
+                    path.push(separator);
+                }
+                path.push_str(&row.name);
+            }
+        }
+        ensure!(path != "Диски", "Выберите диск");
+        if key == 'e' {
+            return Ok(format!(
+                "{}: {}",
+                serde_json::to_string(&self.host)?,
+                serde_json::to_string(&path)?
+            ));
+        }
+        Ok(path)
+    }
     fn load(&mut self, state: &Path) {
         let (send, recv) = std::sync::mpsc::channel();
         let (root, host, parts) = (state.to_owned(), self.host.clone(), self.parts.clone());
@@ -483,7 +515,7 @@ pub(in crate::terminal) fn desk(
     let _mouse = MenuMouse;
     execute!(io::stdout(), event::EnableMouseCapture)?;
     let mut canvas = Canvas::default();
-    let mut browser = Browser::default();
+    let mut browser = page.resume.take().unwrap_or_default();
     let mut chat: Option<(String, Option<iroh::EndpointId>)> = None;
     let mut draft = String::new();
     let mut scroll = 0usize;
@@ -587,7 +619,7 @@ pub(in crate::terminal) fn desk(
                 for j in 0..n.min(count.saturating_sub(start)) {
                     hits.push((2, 8 + j as u16, w - 4, start + j));
                 }
-                hint = "↑↓ Выбор   → Открыть   ← Назад   F5 Обновить   Esc Устройства";
+                hint = "←→ Переход  C Путь  P Каталог  E В конфиг  F5 Обновить  Esc Устройства";
             }
             5 if chat.is_some() => {
                 let (name, _) = chat.as_ref().unwrap();
@@ -873,6 +905,27 @@ pub(in crate::terminal) fn desk(
             continue;
         }
         match code {
+            KeyCode::Char(key) if !browser.host.is_empty() && "cCpPeEсСзЗуУ".contains(key) => {
+                let key = match key {
+                    'c' | 'C' | 'с' | 'С' => 'c',
+                    'p' | 'P' | 'з' | 'З' => 'p',
+                    _ => 'e',
+                };
+                match browser.path(page.focus, key) {
+                    Ok(text) => {
+                        let copied = super::super::editor::copy(&text);
+                        if key == 'e' {
+                            page.resume = Some(browser);
+                            return Ok(Action::Edit(Some(text)));
+                        }
+                        error = match copied {
+                            Ok(result) => format!("{result}  ·  {text}"),
+                            Err(e) => format!("{e}: {text}"),
+                        };
+                    }
+                    Err(e) => error = e.to_string(),
+                }
+            }
             KeyCode::Left | KeyCode::Backspace if !browser.host.is_empty() => {
                 browser.back(state, &mut page.focus)
             }
@@ -900,7 +953,13 @@ pub(in crate::terminal) fn desk(
                             Action::Start
                         });
                     }
-                    1 if i < 3 => return Ok([Action::Invite, Action::Pair, Action::Revoke][i]),
+                    1 if i < 3 => {
+                        return Ok(match i {
+                            0 => Action::Invite,
+                            1 => Action::Pair,
+                            _ => Action::Revoke,
+                        });
+                    }
                     2 => {
                         if !browser.host.is_empty() {
                             browser.enter(state, &mut page.focus);
@@ -927,7 +986,7 @@ pub(in crate::terminal) fn desk(
                         }
                         refresh = Instant::now() - Duration::from_secs(2);
                     }
-                    3 => return Ok(Action::Edit),
+                    3 => return Ok(Action::Edit(None)),
                     4 => return Ok(Action::Settings(i)),
                     6 => return Ok(Action::Update),
                     _ => return Ok(Action::Quit),
@@ -936,4 +995,37 @@ pub(in crate::terminal) fn desk(
             _ => {}
         }
     }
+}
+
+#[test]
+fn remote_paths_use_source_os_and_escape_json() -> Result<()> {
+    for (base, child, expected) in [
+        ("Диски", "C:\\", "C:\\"),
+        ("C:\\", "Учёба", "C:\\Учёба"),
+        ("C:\\Projects", "Rust", "C:\\Projects\\Rust"),
+        ("/", "home", "/home"),
+        ("/tmp", "a\"b", "/tmp/a\"b"),
+    ] {
+        let browser = Browser {
+            host: "pc".into(),
+            view: Some(serde_json::from_value(
+                serde_json::json!({"path":base,"children":[{"name":child,"directory":true,"size":0},{"name":"test.txt","directory":false,"size":1}]}),
+            )?),
+            ..Default::default()
+        };
+        assert_eq!(browser.path(0, 'c')?, expected);
+        let fragment = browser.path(0, 'e')?;
+        let decoded: serde_json::Value = serde_json::from_str(&format!("{{{fragment}}}"))?;
+        assert_eq!(decoded["pc"], expected);
+        if base == "Диски" {
+            assert!(browser.path(0, 'p').is_err());
+        } else {
+            assert_eq!(browser.path(0, 'p')?, base);
+            assert_eq!(
+                browser.path(1, 'e')?,
+                format!("\"pc\": {}", serde_json::to_string(base)?)
+            );
+        }
+    }
+    Ok(())
 }
