@@ -927,6 +927,9 @@ pub async fn run_until(
     tokio::pin!(stop, addresses);
     let mut outgoing = tokio::task::JoinSet::new();
     let mut active = BTreeSet::new();
+    // Keep history and presence checks running while a manifest or file is in flight.
+    let mut transfers = tokio::task::JoinSet::new();
+    let mut pulling = BTreeSet::new();
     let mut retry = BTreeSet::new();
     let mut refresh = tokio::time::interval(interval);
     let mut requests = tokio::time::interval(Duration::from_millis(150));
@@ -970,26 +973,35 @@ pub async fn run_until(
                     outgoing.spawn(async move {
                         let peer = member.key;
                         let result = exchange_peer(&mesh, &endpoint, address, refresh_route).await;
-                        let failed = result.is_err();
-                        match result {
-                            Err(error) => eprintln!("Mesh {peer}: {error:#}"),
-                            Ok(connection) => {
-                                if let Err(error) = files::pull(&mesh, &connection).await {
-                                    eprintln!("Mesh {peer}: {error:#}");
-                                }
-                                connection.close(0u32.into(), b"exchange complete");
-                            }
-                        }
-                        (peer, failed)
+                        (peer, result)
                     });
                 }
             }
             Some(result) = outgoing.join_next(), if !outgoing.is_empty() => {
-                let (peer, failed) = result?;
+                let (peer, result) = result?;
                 active.remove(&peer);
-                if failed && direct.is_none() {
-                    retry.insert(peer);
+                match result {
+                    Err(error) => {
+                        eprintln!("Mesh {peer}: {error:#}");
+                        if direct.is_none() {
+                            retry.insert(peer);
+                        }
+                    }
+                    Ok(connection) if pulling.insert(peer) => {
+                        let mesh = mesh.clone();
+                        transfers.spawn(async move {
+                            if let Err(error) = files::pull(&mesh, &connection).await {
+                                eprintln!("Mesh {peer}: {error:#}");
+                            }
+                            connection.close(0u32.into(), b"exchange complete");
+                            peer
+                        });
+                    }
+                    Ok(connection) => connection.close(0u32.into(), b"history complete"),
                 }
+            }
+            Some(result) = transfers.join_next(), if !transfers.is_empty() => {
+                pulling.remove(&result?);
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break; };
@@ -1005,6 +1017,7 @@ pub async fn run_until(
         }
     }
     outgoing.shutdown().await;
+    transfers.shutdown().await;
     endpoint.close().await;
     std::fs::remove_file(listener)?;
     Ok(())
@@ -1044,18 +1057,78 @@ async fn exchange_peer(
     Ok(connection)
 }
 
-async fn handle(connection: Connection, mesh: &Mesh) -> Result<()> {
+async fn handle(connection: Connection, mesh: &Arc<Mesh>) -> Result<()> {
     let peer = connection.remote_id();
     while let Ok(Ok((mut send, mut receive))) =
         tokio::time::timeout(wire::TIMEOUT, connection.accept_bi()).await
     {
         let invocation = wire::read_request(&mut receive).await;
         let result = match invocation {
-            Ok((request, data)) if data.is_empty() => files::serve(mesh, peer, request),
+            Ok((request, data)) if data.is_empty() => {
+                // Manifest generation can hash large folders. Keep the network runtime responsive.
+                let mesh = mesh.clone();
+                tokio::task::spawn_blocking(move || files::serve(&mesh, peer, request)).await?
+            }
             Ok(_) => Err(anyhow::anyhow!("unexpected mesh payload")),
             Err(error) => Err(error),
         };
         wire::reply(&mut send, result).await?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn history_continues_while_manifest_is_pending() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state = temp.path().join("state");
+    std::fs::create_dir(&state)?;
+    let root = temp.path().join("incoming");
+    std::fs::create_dir(&root)?;
+    let bind = Some("127.0.0.1:0".parse()?);
+    let remote = wire::bind_protocol(SecretKey::generate(), bind, PROTOCOL).await?;
+    init(&state, "test".into(), "local".into(), bind)?;
+    let mut setup = Mesh::open(&state)?.setup;
+    setup.members.insert(
+        "remote".into(),
+        Member {
+            key: remote.id(),
+            address: Some(*remote.addr().ip_addrs().next().context("missing address")?),
+        },
+    );
+    write_json(&state.join("mesh/members.json"), &setup)?;
+    let config = temp.path().join("policy.json");
+    write_json(
+        &config,
+        &serde_json::json!({"docs": {
+            "paths": {"local": root, "remote": temp.path().join("source")},
+            "exchange": [{"from":"remote","to":"local"}]
+        }}),
+    )?;
+    publish(&state, &config, vec![])?;
+    let exchange = async || -> Result<Connection> {
+        let conn = remote.accept().await.context("closed")?.await?;
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        let (files::Request::Exchange(history), _) = wire::read_request(&mut rx).await? else {
+            anyhow::bail!("expected history");
+        };
+        wire::reply(&mut tx, Ok((files::Answer::Exchange(history), vec![]))).await?;
+        Ok(conn)
+    };
+    let scenario = async {
+        let first = exchange().await?;
+        let (_pending, mut rx) = first.accept_bi().await?;
+        let (request, _) = wire::read_request(&mut rx).await?;
+        assert!(matches!(request, files::Request::Manifest { .. }));
+        let second = exchange().await?;
+        second.closed().await;
+        assert!(first.close_reason().is_none());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = run_until(&state, bind, Duration::from_millis(250), |_,_| Ok(()), std::future::pending()) => result?,
+        result = tokio::time::timeout(Duration::from_secs(6), scenario) => result??,
+    }
+    remote.close().await;
     Ok(())
 }
