@@ -1,3 +1,4 @@
+mod discovery;
 mod enrollment;
 mod files;
 mod live;
@@ -926,6 +927,7 @@ pub async fn run_until(
     tokio::pin!(stop, addresses);
     let mut outgoing = tokio::task::JoinSet::new();
     let mut active = BTreeSet::new();
+    let mut retry = BTreeSet::new();
     let mut refresh = tokio::time::interval(interval);
     let mut requests = tokio::time::interval(Duration::from_millis(150));
     let mut policy_error = None;
@@ -962,19 +964,32 @@ pub async fn run_until(
                     if let Some(socket) = member.address {
                         address = address.with_ip_addr(socket);
                     }
+                    let refresh_route = direct.is_none() && retry.remove(&member.key);
                     let endpoint = endpoint.clone();
                     let mesh = mesh.clone();
                     outgoing.spawn(async move {
                         let peer = member.key;
-                        if let Err(error) = exchange_peer(&mesh, &endpoint, address).await {
-                            eprintln!("Mesh {peer}: {error:#}");
+                        let result = exchange_peer(&mesh, &endpoint, address, refresh_route).await;
+                        let failed = result.is_err();
+                        match result {
+                            Err(error) => eprintln!("Mesh {peer}: {error:#}"),
+                            Ok(connection) => {
+                                if let Err(error) = files::pull(&mesh, &connection).await {
+                                    eprintln!("Mesh {peer}: {error:#}");
+                                }
+                                connection.close(0u32.into(), b"exchange complete");
+                            }
                         }
-                        peer
+                        (peer, failed)
                     });
                 }
             }
             Some(result) = outgoing.join_next(), if !outgoing.is_empty() => {
-                active.remove(&result?);
+                let (peer, failed) = result?;
+                active.remove(&peer);
+                if failed && direct.is_none() {
+                    retry.insert(peer);
+                }
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break; };
@@ -998,11 +1013,19 @@ pub async fn run_until(
 async fn exchange_peer(
     mesh: &Mesh,
     endpoint: &iroh::Endpoint,
-    address: EndpointAddr,
-) -> Result<()> {
-    let connection = tokio::time::timeout(Duration::from_secs(10), async {
-        let connection = endpoint.connect(address, PROTOCOL).await?;
-        let history = mesh.load()?;
+    mut address: EndpointAddr,
+    refresh_route: bool,
+) -> Result<Connection> {
+    if refresh_route {
+        discovery::refresh(endpoint, &mut address).await;
+    }
+    let connection =
+        tokio::time::timeout(Duration::from_secs(25), endpoint.connect(address, PROTOCOL))
+            .await
+            .context("mesh connect timed out (25s)")?
+            .context("mesh connect")?;
+    let history = mesh.load()?;
+    tokio::time::timeout(Duration::from_secs(10), async {
         let (answer, data): (files::Answer, _) =
             wire::call(&connection, &files::Request::Exchange(history), &[]).await?;
         ensure!(data.is_empty(), "unexpected mesh payload");
@@ -1010,17 +1033,15 @@ async fn exchange_peer(
             anyhow::bail!("expected mesh exchange");
         };
         mesh.exchange(other)?;
-        Ok::<_, anyhow::Error>(connection)
+        Ok::<_, anyhow::Error>(())
     })
     .await
-    .context("peer exchange timed out")??;
+    .context("mesh history exchange timed out (10s)")??;
     live::seen(mesh, connection.remote_id());
     if let Err(e) = live::deliver(mesh, &connection).await {
         eprintln!("Личный чат: {e:#}");
     }
-    let result = files::pull(mesh, &connection).await;
-    connection.close(0u32.into(), b"exchange complete");
-    result
+    Ok(connection)
 }
 
 async fn handle(connection: Connection, mesh: &Mesh) -> Result<()> {
